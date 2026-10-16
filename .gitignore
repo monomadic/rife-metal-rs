@@ -1,0 +1,5 @@
+/target/
+/native/.build/
+/native/.build-deps/
+/native/.swiftpm/
+__pycache__/
