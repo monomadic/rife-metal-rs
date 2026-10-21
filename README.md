@@ -109,3 +109,21 @@ RIFE Metal library rather than Apple's VT frame interpolation model.
 model path, full wall time, and stage times. Stages overlap; do not add them.
 Compare `wall_s` and `output_fps_end_to_end` using identical input, tier, encoder,
 bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured checks.
+
+## In-memory host interface
+
+The native library also exports `rm_pair_open_v1`, `rm_pair_run_v1` and
+`rm_pair_close_v1` for the external Abner RIFE Metal plugin. Each context retains
+one model/graph cache and two input buffers. It accepts packed full-range RGB16
+SDR Rec.709, rounds to 8-bit BGRA for RIFE, and expands the generated BGRA result
+back to RGB16. This is an 8-bit inference path, not a 16-bit model.
+
+Call on one thread; pass arrays of `width * height * 3` elements and a phase
+strictly between zero and one. `open` returns an opaque context or null; `run`
+returns 1 on success or 0 on error. Both accept a caller-owned error buffer and
+its capacity, filled with a terminated UTF-8 message on failure. Release each
+context with `close` before unloading the library. Runtime resources remain
+beside the dylib. No media decoding, encoding or files are used by this API.
+
+Re-run `./install.sh` to make this interface available to plugins. The video CLI
+continues to use its existing resident streaming interface.
