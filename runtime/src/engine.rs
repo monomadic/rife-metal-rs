@@ -1,0 +1,661 @@
+use crate::video::Image;
+use crate::{
+    gpu::*,
+    graph::{self, Compiled},
+    weights::Weights,
+};
+use anyhow::{ensure, Result};
+use objc2_metal::*;
+use std::path::Path;
+struct Slot {
+    image: Buffer,
+    internal: Buffer,
+    feature: Buffer,
+}
+struct Pool {
+    flow: [Buffer; 2],
+    mask: [Buffer; 2],
+    feat: [Buffer; 2],
+    raw_flow: Buffer,
+    raw_mask: Buffer,
+    warped: [Buffer; 2],
+    wf: [Buffer; 2],
+    fullwarp: [Buffer; 2],
+    t: Buffer,
+    src_full: [Texture; 2],
+    src_int: [Texture; 2],
+    feature: [Texture; 2],
+    stage_flow: [Texture; 2],
+    stage_warp: [Texture; 2],
+    stage_wf: [Texture; 2],
+    final_flow: [Texture; 2],
+}
+pub struct Engine {
+    gpu: Gpu,
+    pool: Pool,
+    slots: [Slot; 2],
+    legacy_slots: Option<[Slot; 2]>,
+    head: Compiled,
+    stages: Vec<Compiled>,
+    add_flow: Compiled,
+    add_mask: Compiled,
+    cache: TextureCache,
+    padded_input: Option<Image>,
+    w: usize,
+    h: usize,
+    pw: usize,
+    ph: usize,
+    iw: usize,
+    ih: usize,
+    scale: f32,
+    prev: usize,
+    has_prev: bool,
+    rounding: Option<[u32; 2]>,
+}
+/// RIFE's original HalfPrecision.floatToBits: nearest with midpoint magnitude up.
+/// metal-bridge::f16 remains nearest-even; changing it would alter other ports.
+pub fn timestep_half(value: f32) -> u16 {
+    let b = value.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 255) as i32 - 127 + 15;
+    let m = b & 0x7fffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let shift = (14 - exp) as u32;
+        return sign | (((m | 0x800000) + (1 << (shift - 1))) >> shift) as u16;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00 | if m == 0 { 0 } else { (m >> 13) as u16 | 1 };
+    }
+    let mut m = m + 0x1000;
+    let mut e = exp;
+    if m & 0x800000 != 0 {
+        m = 0;
+        e += 1;
+    }
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((e as u16) << 10) | (m >> 13) as u16
+}
+impl Engine {
+    pub fn new(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
+        objc2::rc::autoreleasepool(|_| Self::open(w, h, tier, model, shader))
+    }
+    fn open(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
+        ensure!(
+            (16..=8192).contains(&w) && (16..=4320).contains(&h),
+            "unsupported image dimensions"
+        );
+        let (multiple, scale) = match tier {
+            "hq" => (64, 1.0f32),
+            "balanced" => (128, 0.5),
+            "fast" => (256, 0.25),
+            _ => anyhow::bail!("unknown quality tier"),
+        };
+        let (pw, ph) = (
+            w.div_ceil(multiple) * multiple,
+            h.div_ceil(multiple) * multiple,
+        );
+        let (iw, ih) = ((pw as f32 * scale) as usize, (ph as f32 * scale) as usize);
+        let weights = Weights::load(model)?;
+        let gpu = Gpu::new(shader)?;
+        let head = graph::head(&weights, iw, ih)?;
+        let stages = weights
+            .header
+            .scale_list
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| graph::stage(&weights, iw, ih, i, s))
+            .collect::<Result<Vec<_>>>()?;
+        let add_flow = graph::addition(iw, ih, 4)?;
+        let add_mask = graph::addition(iw, ih, 1)?;
+        let ib = |c| gpu.buffer(iw * ih * c * 2, false);
+        let fb = || gpu.buffer(pw * ph * 3 * 2, false);
+        let it = |f| gpu.texture(iw, ih, f, false);
+        let ft = |f| gpu.texture(pw, ph, f, false);
+        let slots = [0, 1].map(|_| -> Result<Slot> {
+            let image = gpu.buffer(pw * ph * 6, true)?;
+            let internal = if scale == 1.0 {
+                image.clone()
+            } else {
+                gpu.buffer(iw * ih * 6, true)?
+            };
+            Ok(Slot {
+                image,
+                internal,
+                feature: gpu.buffer(iw * ih * 8, true)?,
+            })
+        });
+        let [s0, s1] = slots;
+        let src_full = [
+            ft(MTLPixelFormat::RGBA16Float)?,
+            ft(MTLPixelFormat::RGBA16Float)?,
+        ];
+        let src_int = if scale == 1.0 {
+            src_full.clone()
+        } else {
+            [
+                it(MTLPixelFormat::RGBA16Float)?,
+                it(MTLPixelFormat::RGBA16Float)?,
+            ]
+        };
+        let pool = Pool {
+            flow: [ib(4)?, ib(4)?],
+            mask: [ib(1)?, ib(1)?],
+            feat: [ib(8)?, ib(8)?],
+            raw_flow: ib(4)?,
+            raw_mask: ib(1)?,
+            warped: [ib(3)?, ib(3)?],
+            wf: [ib(4)?, ib(4)?],
+            fullwarp: [fb()?, fb()?],
+            t: gpu.buffer(iw * ih * 2, true)?,
+            src_full,
+            src_int,
+            feature: [
+                it(MTLPixelFormat::RGBA16Float)?,
+                it(MTLPixelFormat::RGBA16Float)?,
+            ],
+            stage_flow: [
+                it(MTLPixelFormat::RG16Float)?,
+                it(MTLPixelFormat::RG16Float)?,
+            ],
+            stage_warp: [
+                it(MTLPixelFormat::RGBA16Float)?,
+                it(MTLPixelFormat::RGBA16Float)?,
+            ],
+            stage_wf: [
+                it(MTLPixelFormat::RGBA16Float)?,
+                it(MTLPixelFormat::RGBA16Float)?,
+            ],
+            final_flow: [
+                ft(MTLPixelFormat::RG16Float)?,
+                ft(MTLPixelFormat::RG16Float)?,
+            ],
+        };
+        let cache = TextureCache::new(&gpu)?;
+        let padded_input = if (w, h) != (pw, ph) {
+            Some(Image::allocate(pw, ph)?)
+        } else {
+            None
+        };
+        let rounding = if scale <= 0.5 {
+            Self::probe_add(&gpu, &add_flow, iw, ih, 4)?
+                .zip(Self::probe_add(&gpu, &add_mask, iw, ih, 1)?)
+                .map(|(a, b)| [a, b])
+        } else {
+            None
+        };
+        Ok(Self {
+            gpu,
+            pool,
+            slots: [s0?, s1?],
+            legacy_slots: None,
+            head,
+            stages,
+            add_flow,
+            add_mask,
+            cache,
+            padded_input,
+            w,
+            h,
+            pw,
+            ph,
+            iw,
+            ih,
+            scale,
+            prev: 0,
+            has_prev: false,
+            rounding,
+        })
+    }
+    fn probe_add(gpu: &Gpu, exe: &Compiled, w: usize, h: usize, c: usize) -> Result<Option<u32>> {
+        let count = w * h * c;
+        let a = gpu.buffer(count * 2, true)?;
+        let b = gpu.buffer(count * 2, true)?;
+        let out = gpu.buffer(count * 2, true)?;
+        let ap =
+            unsafe { std::slice::from_raw_parts_mut(a.contents().as_ptr().cast::<u16>(), count) };
+        let bp =
+            unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<u16>(), count) };
+        let period = count.min(0x7bff * 2);
+        let mut even = Vec::with_capacity(period);
+        let mut away = Vec::with_capacity(period);
+        for i in 0..period {
+            ap[i] = ((i * 73) % 0x7bff) as u16 | if i % 2 == 0 { 0x8000 } else { 0 };
+            bp[i] = ((i * 193 + 79) % 0x7bff) as u16 | if i % 3 == 0 { 0x8000 } else { 0 };
+            let exact = metal_bridge::f16::to_f32(ap[i]) + metal_bridge::f16::to_f32(bp[i]);
+            let e = metal_bridge::f16::from_f32(exact);
+            let magnitude = metal_bridge::f16::to_f32(e).abs();
+            let a = if magnitude < exact.abs()
+                && e & 0x7fff < 0x7bff
+                && exact.abs() == (magnitude + metal_bridge::f16::to_f32((e & 0x7fff) + 1)) / 2.0
+            {
+                e + 1
+            } else {
+                e
+            };
+            even.push(e);
+            away.push(a);
+        }
+        for i in period..count {
+            ap[i] = ap[i % period];
+            bp[i] = bp[i % period];
+        }
+        let cb = gpu.command()?;
+        exe.encode(
+            &cb,
+            &[data(&a, &[1, h, w, c]), data(&b, &[1, h, w, c])],
+            &[data(&out, &[1, h, w, c])],
+        );
+        cb.finish()?;
+        let output =
+            unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u16>(), count) };
+        Ok(
+            if output
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == even[i % period])
+            {
+                Some(0)
+            } else if output
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == away[i % period])
+            {
+                Some(1)
+            } else {
+                None
+            },
+        )
+    }
+    /// Keep the stateless v1 ABI from changing a v2 stream's cached frame.
+    /// Only image/feature slots are separate; the model, graphs and scratch pool
+    /// remain shared, and each call drains its command buffers before swapping.
+    pub fn isolated_pair(&mut self, a: &Image, b: &Image, phase: f32) -> Result<Image> {
+        let mut legacy = match self.legacy_slots.take() {
+            Some(s) => s,
+            None => {
+                let one = || -> Result<Slot> {
+                    let image = self.gpu.buffer(self.pw * self.ph * 6, true)?;
+                    let internal = if self.scale == 1.0 {
+                        image.clone()
+                    } else {
+                        self.gpu.buffer(self.iw * self.ih * 6, true)?
+                    };
+                    Ok(Slot {
+                        image,
+                        internal,
+                        feature: self.gpu.buffer(self.iw * self.ih * 8, true)?,
+                    })
+                };
+                [one()?, one()?]
+            }
+        };
+        let saved = (self.prev, self.has_prev);
+        std::mem::swap(&mut self.slots, &mut legacy);
+        self.reset();
+        let result = self
+            .push_pixels(a, &[])
+            .and_then(|_| self.push_pixels(b, &[phase]))
+            .and_then(|mut out| {
+                ensure!(out.len() == 1, "unexpected pair output count");
+                Ok(out.remove(0))
+            });
+        std::mem::swap(&mut self.slots, &mut legacy);
+        self.prev = saved.0;
+        self.has_prev = saved.1;
+        self.legacy_slots = Some(legacy);
+        result
+    }
+    pub fn reset(&mut self) {
+        self.has_prev = false;
+        self.prev = 0;
+    }
+    fn prep(&self, cb: &Command, slot: usize, expand: bool, input: &Texture) -> Result<()> {
+        let s = &self.slots[slot];
+        let g = &self.gpu;
+        let p = &self.pool;
+        g.dispatch(
+            cb,
+            "rifeBGRAToRGB",
+            self.pw,
+            self.ph,
+            &[&s.image],
+            &[input],
+            &[],
+        )?;
+        if self.scale != 1.0 {
+            g.dispatch(
+                cb,
+                "rifeBGRADownsampleToRGB",
+                self.iw,
+                self.ih,
+                &[&s.internal],
+                &[input],
+                &[
+                    (1, bytes(&(1.0 / self.scale))),
+                    (2, bytes(&[self.iw as u32, self.ih as u32])),
+                ],
+            )?;
+        }
+        self.head.encode(
+            cb,
+            &[data(&s.internal, &[1, self.ih, self.iw, 3])],
+            &[data(&s.feature, &[1, self.ih, self.iw, 4])],
+        );
+        if expand {
+            for (side, idx) in [self.prev, slot].into_iter().enumerate() {
+                let s = &self.slots[idx];
+                g.dispatch(
+                    cb,
+                    "rifeRGBBufToRGBATex",
+                    self.pw,
+                    self.ph,
+                    &[&s.image],
+                    &[&p.src_full[side]],
+                    &[],
+                )?;
+                g.dispatch(
+                    cb,
+                    "rifeRGBBufToRGBATex",
+                    self.iw,
+                    self.ih,
+                    &[&s.internal],
+                    &[&p.src_int[side]],
+                    &[],
+                )?;
+                g.dispatch(
+                    cb,
+                    "rife4ChBufToRGBATex",
+                    self.iw,
+                    self.ih,
+                    &[&s.feature],
+                    &[&p.feature[side]],
+                    &[],
+                )?;
+            }
+        }
+        Ok(())
+    }
+    pub fn push_bgra(&mut self, bgra: &[u8], phases: &[f32]) -> Result<Vec<Vec<u8>>> {
+        let image = Image::new(self.w, self.h, bgra)?;
+        self.push_pixels(&image, phases)?
+            .iter()
+            .map(Image::bgra)
+            .collect()
+    }
+    pub fn push_pixels(&mut self, image: &Image, phases: &[f32]) -> Result<Vec<Image>> {
+        objc2::rc::autoreleasepool(|_| self.push_inner(image, phases))
+    }
+    fn push_inner(&mut self, image: &Image, phases: &[f32]) -> Result<Vec<Image>> {
+        ensure!(
+            image.dimensions() == (self.w, self.h),
+            "input geometry changed"
+        );
+        ensure!(
+            phases.len() <= 16 && phases.iter().all(|&t| t.is_finite() && t > 0.0 && t < 1.0),
+            "invalid phases"
+        );
+        let view = if let Some(padded) = &mut self.padded_input {
+            image.pad_into(padded)?;
+            self.cache.view(padded)?
+        } else {
+            self.cache.view(image)?
+        };
+        let curr = 1 - self.prev;
+        let mut cb = self.gpu.command()?;
+        self.prep(
+            &cb,
+            curr,
+            self.has_prev && !phases.is_empty(),
+            &view.texture,
+        )?;
+        if !self.has_prev || phases.is_empty() {
+            cb.finish()?;
+            self.prev = curr;
+            self.has_prev = true;
+            return Ok(vec![]);
+        }
+        let multi = phases.len() > 1;
+        if multi {
+            cb.finish()?;
+            cb = self.gpu.command()?;
+        }
+        let mut outputs = Vec::new();
+        let mut first_command = Some(cb);
+        for &phase in phases {
+            let cb = match first_command.take() {
+                Some(cb) => cb,
+                None => self.gpu.command()?,
+            };
+            let half = timestep_half(phase);
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.pool.t.contents().as_ptr().cast::<u16>(),
+                    self.iw * self.ih,
+                )
+                .fill(half);
+            }
+            let output = Image::allocate(self.pw, self.ph)?;
+            let output_view = self.cache.view(&output)?;
+            self.infer(&cb, curr, &output_view.texture)?;
+            cb.finish()?;
+            outputs.push(output.crop(self.w, self.h)?);
+        }
+        self.prev = curr;
+        Ok(outputs)
+    }
+    fn infer(&self, cb: &Command, curr: usize, output: &Texture) -> Result<()> {
+        let (g, p) = (&self.gpu, &self.pool);
+        let (w, h) = (self.iw, self.ih);
+        let rgb = [1, h, w, 3];
+        let f4 = [1, h, w, 4];
+        let mask = [1, h, w, 1];
+        let f8 = [1, h, w, 8];
+        let a = &self.slots[self.prev];
+        let b = &self.slots[curr];
+        let mut acc = 0;
+        let mut feat = 0;
+        for (i, stage) in self.stages.iter().enumerate() {
+            let out_feat = if i == 0 { 0 } else { 1 - feat };
+            let inputs = if i == 0 {
+                vec![
+                    data(&a.internal, &rgb),
+                    data(&b.internal, &rgb),
+                    data(&a.feature, &f4),
+                    data(&b.feature, &f4),
+                    data(&p.t, &mask),
+                ]
+            } else {
+                vec![
+                    data(&a.internal, &rgb),
+                    data(&b.internal, &rgb),
+                    data(&p.t, &mask),
+                    data(&p.warped[0], &rgb),
+                    data(&p.warped[1], &rgb),
+                    data(&p.wf[0], &f4),
+                    data(&p.wf[1], &f4),
+                    data(&p.mask[acc], &mask),
+                    data(&p.feat[feat], &f8),
+                    data(&p.flow[acc], &f4),
+                ]
+            };
+            if i == 0 {
+                stage.encode(
+                    cb,
+                    &inputs,
+                    &[
+                        data(&p.flow[0], &f4),
+                        data(&p.mask[0], &mask),
+                        data(&p.feat[out_feat], &f8),
+                    ],
+                );
+            } else {
+                stage.encode(
+                    cb,
+                    &inputs,
+                    &[
+                        data(&p.raw_flow, &f4),
+                        data(&p.raw_mask, &mask),
+                        data(&p.feat[out_feat], &f8),
+                    ],
+                );
+                if let Some(rounding) = self.rounding {
+                    g.dispatch(
+                        cb,
+                        "rifeAccumulateFlowMaskRNA",
+                        w,
+                        h,
+                        &[
+                            &p.flow[acc],
+                            &p.raw_flow,
+                            &p.flow[1 - acc],
+                            &p.mask[acc],
+                            &p.raw_mask,
+                            &p.mask[1 - acc],
+                        ],
+                        &[],
+                        &[(6, bytes(&[w as u32, h as u32])), (7, bytes(&rounding))],
+                    )?;
+                } else {
+                    self.add_flow.encode(
+                        cb,
+                        &[data(&p.flow[acc], &f4), data(&p.raw_flow, &f4)],
+                        &[data(&p.flow[1 - acc], &f4)],
+                    );
+                    self.add_mask.encode(
+                        cb,
+                        &[data(&p.mask[acc], &mask), data(&p.raw_mask, &mask)],
+                        &[data(&p.mask[1 - acc], &mask)],
+                    );
+                }
+                acc = 1 - acc;
+            }
+            feat = out_feat;
+            if i + 1 == self.stages.len() {
+                continue;
+            }
+            g.dispatch(
+                cb,
+                "rifeFlowSplit",
+                w,
+                h,
+                &[&p.flow[acc]],
+                &[&p.stage_flow[0], &p.stage_flow[1]],
+                &[],
+            )?;
+            for side in 0..2 {
+                g.dispatch(
+                    cb,
+                    "rifeBackwardWarp",
+                    w,
+                    h,
+                    &[],
+                    &[&p.src_int[side], &p.stage_flow[side], &p.stage_warp[side]],
+                    &[],
+                )?;
+                g.dispatch(
+                    cb,
+                    "rifeRGBATexToRGBBuf",
+                    w,
+                    h,
+                    &[&p.warped[side]],
+                    &[&p.stage_warp[side]],
+                    &[],
+                )?;
+                g.dispatch(
+                    cb,
+                    "rifeBackwardWarp",
+                    w,
+                    h,
+                    &[],
+                    &[&p.feature[side], &p.stage_flow[side], &p.stage_wf[side]],
+                    &[],
+                )?;
+                g.dispatch(
+                    cb,
+                    "rifeRGBATexTo4ChBuf",
+                    w,
+                    h,
+                    &[&p.wf[side]],
+                    &[&p.stage_wf[side]],
+                    &[],
+                )?;
+            }
+        }
+        if self.scale != 1.0 {
+            g.dispatch(
+                cb,
+                "rifeFlowUpsampleSplit",
+                self.pw,
+                self.ph,
+                &[&p.flow[acc]],
+                &[&p.final_flow[0], &p.final_flow[1]],
+                &[
+                    (1, bytes(&[w as u32, h as u32])),
+                    (2, bytes(&(1.0 / self.scale))),
+                ],
+            )?;
+        } else {
+            g.dispatch(
+                cb,
+                "rifeFlowSplit",
+                self.pw,
+                self.ph,
+                &[&p.flow[acc]],
+                &[&p.final_flow[0], &p.final_flow[1]],
+                &[],
+            )?;
+        }
+        for side in 0..2 {
+            g.dispatch(
+                cb,
+                "rifeBackwardWarpToBuffer",
+                self.pw,
+                self.ph,
+                &[&p.fullwarp[side]],
+                &[&p.src_full[side], &p.final_flow[side]],
+                &[(1, bytes(&[self.pw as u32, self.ph as u32]))],
+            )?;
+        }
+        if self.scale == 1.0 {
+            g.dispatch(
+                cb,
+                "rifeBlendAndPack",
+                self.pw,
+                self.ph,
+                &[&p.fullwarp[0], &p.fullwarp[1], &p.mask[acc]],
+                &[output],
+                &[],
+            )?;
+        } else {
+            g.dispatch(
+                cb,
+                "rifeBlendUpsampleMaskAndPack",
+                self.pw,
+                self.ph,
+                &[&p.fullwarp[0], &p.fullwarp[1], &p.mask[acc]],
+                &[output],
+                &[(3, bytes(&[w as u32, h as u32]))],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn original_timestep_rounding_is_distinct_from_bridge_even_rounding() {
+        let tie = f32::from_bits(0x3f001000);
+        assert_eq!(super::timestep_half(tie), 0x3801);
+        assert_eq!(metal_bridge::f16::from_f32(tie), 0x3800);
+        assert_eq!(super::timestep_half(-tie), 0xb801);
+        for h in 0..=0x3c00u16 {
+            assert_eq!(super::timestep_half(metal_bridge::f16::to_f32(h)), h);
+        }
+    }
+}

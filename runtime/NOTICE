@@ -1,0 +1,10 @@
+RIFE Metal Rust runtime
+
+Graph architecture, weight layout, stream orchestration and shader interface
+ported from cinemore/rife-metal 0.1.7, commit
+1fef4869a44fca32848102b9f6a774a20eb50db6, licensed under Apache-2.0.
+The original Metal shader library and RIFE 4.26 weights are fetched separately;
+they are not checked into this repository. See runtime/LICENSE for the license.
+
+Shared Metal infrastructure is provided by topaz-rs/crates/metal-bridge
+(Apache-2.0). No proprietary Topaz models or native application code are used.

@@ -3,10 +3,14 @@ name = "rife-metal-rs"
 version = "0.1.0"
 edition = "2021"
 description = "Streaming RIFE Metal video interpolation and hardware encoding for Apple silicon"
+[workspace]
+members = ["runtime"]
+resolver = "2"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+rife-runtime = { path = "runtime" }
 [profile.release]
 lto = "thin"
 codegen-units = 1

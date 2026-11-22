@@ -3,3 +3,7 @@
 /native/.build-deps/
 /native/.swiftpm/
 __pycache__/
+/runtime/target/
+/reference/swift/.build/
+/reference/swift/.swiftpm/
+/reference/runtime/

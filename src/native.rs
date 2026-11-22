@@ -4,24 +4,11 @@ use std::{
     ffi::{c_char, c_void, CStr, CString},
     ptr,
 };
-unsafe extern "C" {
-    fn rm_open(json: *const c_char, error: *mut c_char, size: usize) -> *mut c_void;
-    fn rm_close(p: *mut c_void);
-    fn rm_release(p: *mut c_void);
-    fn rm_info(p: *mut c_void) -> *mut c_char;
-    fn rm_error(p: *mut c_void) -> *mut c_char;
-    fn rm_string_free(p: *mut c_char);
-    fn rm_next(p: *mut c_void, time: *mut i64) -> *mut c_void;
-    fn rm_push(
-        p: *mut c_void,
-        input: *mut c_void,
-        phases: *const f32,
-        count: usize,
-        outputs: *mut *mut c_void,
-    ) -> i32;
-    fn rm_write(p: *mut c_void, frame: *mut c_void, value: i64, scale: i32) -> i32;
-    fn rm_finish(p: *mut c_void, value: i64, scale: i32) -> i32;
-}
+use RifeNative::abi::{
+    rm_close, rm_error, rm_finish, rm_info, rm_next, rm_open, rm_push, rm_release, rm_string_free,
+    rm_write,
+};
+
 pub struct Engine(*mut c_void);
 pub struct Frame(pub *mut c_void);
 impl Drop for Engine {

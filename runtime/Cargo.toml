@@ -1,0 +1,29 @@
+[package]
+name = "rife-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+[lib]
+name = "RifeNative"
+crate-type = ["rlib", "cdylib"]
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+libc = "0.2"
+metal-bridge = { path = "../../topaz-rs/crates/metal-bridge" }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-metal-performance-shaders = "0.3"
+objc2-metal-performance-shaders-graph = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video", "objc2-core-foundation"] }
+objc2-core-foundation = "0.3"
+objc2-core-video = {version = "0.3", features = ["objc2-metal"]}
+objc2-core-media = "0.3"
+objc2-core-graphics = "0.3"
+objc2-video-toolbox = "0.3"
+block2 = "0.6"
+[dev-dependencies]
+libloading = "0.8"

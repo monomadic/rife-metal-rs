@@ -2,7 +2,7 @@
 # Pin upstream algorithm, model and precompiled Metal shaders together. No Xcode Metal compiler needed.
 set -eu
 cd "$(dirname "$0")"
-[ "$(uname -m)" = arm64 ] || { echo 'rife-video requires Apple silicon' >&2; exit 1; }
+[ "$(uname -m)" = arm64 ] || { echo 'rife-metal-rs requires Apple silicon' >&2; exit 1; }
 commit=1fef4869a44fca32848102b9f6a774a20eb50db6
 archive_sha=2340d5353afec68fd3c5ab4138a36d139aadd99b862842abee3b3db2ca864690
 mkdir -p .build-deps
@@ -26,7 +26,8 @@ tar -xzf "$archive" -C .build-deps/release
 shader=$(find .build-deps/release -name default.metallib -type f | head -1)
 [ -n "$shader" ] || { echo 'release contains no Metal shader library' >&2; exit 1; }
 cp "$shader" .build-deps/rife-metal/Sources/RifeMetalCore/default.metallib
-# Integration-only manifest: upstream Swift/shader/model code is not patched.
+# Optional Swift oracle manifest only; production Rust reads the assets directly.
+# Upstream shader/model code is not patched.
 cat > .build-deps/rife-metal/Package.swift <<'SWIFT'
 // swift-tools-version: 5.10
 import PackageDescription

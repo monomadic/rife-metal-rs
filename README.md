@@ -21,36 +21,41 @@ resolution motion estimation; output dimensions stay unchanged.
 
 ## Build and install on another Mac
 
-Requires Apple silicon, macOS 14+, Rust/Cargo, current Apple command-line tools
-with **Swift 6.2 or newer**, and FFmpeg including libsvtav1 for AV1 output.
+Requires Apple silicon, macOS 14+, Rust/Cargo, Apple command-line linker tools,
+and FFmpeg including libsvtav1 for AV1 output. The shared `metal-bridge` crate
+comes from a sibling [topaz-rs](https://github.com/monomadic/topaz-rs) checkout:
+`../topaz-rs/crates/metal-bridge`. Swift is not required for the production build.
 
 ```sh
 xcode-select --install             # if developer tools are not installed
 brew install rust ffmpeg           # if not already installed
+# Keep rife-metal-rs and topaz-rs beside one another under your source directory.
 cd /path/to/rife-metal-rs
 ./install.sh
 ```
 
-This is currently a local standalone repository; copy/clone this repository to
-the other machine first. No upstream GitHub repository is assumed. The installer
-fetches pinned public RIFE sources/model/shaders, verifies the release archive's
-SHA-256, builds, and installs to `~/.local/bin/rife-metal-rs`. `PREFIX=/other/path`
-changes the prefix. The executable, dylib, model and shader bundles live together
-under `~/.local/libexec/rife-metal-rs/`; keep that directory together when moving
-an installation. The installed runtime does not need the source checkout.
+The installer fetches pinned public RIFE assets, verifies the release archive's
+SHA-256, builds the Rust workspace and installs `~/.local/bin/rife-metal-rs`.
+`PREFIX=/other/path` changes the prefix. The executable, Rust dylib, model and
+shader bundles live under `~/.local/libexec/rife-metal-rs/`; keep that directory
+together when moving an installation. Installed files do not need either source
+checkout. The `libRifeNative.dylib` name and `RifeMetal_*.bundle` resource names
+remain compatible with existing Abner plugins; the dylib implementation is Rust.
 
 For development:
 
 ```sh
 ./prepare.sh
-cargo build --release --locked
-cargo test --release --locked
+cargo build --release --locked --workspace
+cargo test --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
 python3 tests/integration.py target/release/rife-metal-rs --large
 ```
 
-Use release builds for measurement. `cargo build` invokes SwiftPM for the native
-adapter after preparation. No full Xcode Metal compiler is needed: the verified
-upstream release supplies the matching precompiled shader library.
+The build script stages model/shader resources only. No Swift compilation or
+linking is performed. The verified upstream release supplies the precompiled
+Metal shader library, so a full Xcode Metal compiler is not required either.
+The shared bridge revision used for validation is recorded in [VALIDATION.md](VALIDATION.md).
 
 ## Export and safety
 
@@ -85,25 +90,39 @@ preserves display transforms; AV1 supports right-angle rotation without mirrorin
 
 ## Architecture and optimization
 
-The setup/export pattern follows `interpolate-resolve`, but uses the public
-RIFE Metal library rather than Apple's VT frame interpolation model.
+All host/runtime code is Rust. The original RIFE Metal shaders and Apple's
+Metal/MPSGraph, VideoToolbox, AVFoundation and CoreVideo frameworks remain.
 
-- Rust owns argument validation, exact rational scheduling, output naming,
-  compressed remux/audio mux, atomic publication, buffer ownership, and reporting.
-- `native/Sources/NativeRife` is a Swift C-ABI adapter for public Apple frameworks
-  and upstream `RifeMetal`. **The model implementation is not a Rust port.** It is
-  linked into the Rust process; the CLI does not shell out to `rife-video` or
-  the upstream image CLI.
-- VideoToolbox decode is explicitly hardware-required and verified. A bounded
-  three-frame decode queue overlaps decoding with inference/encoding. One RIFE
-  stream caches adjacent-frame features across the clip. Pixel buffers cross
-  the FFI as retained opaque handles, with Rust RAII releases.
-- HEVC/ProRes take pixel buffers directly. AV1 gets an in-memory pipe. Internal
-  GPU transfers/conversions remain: no PNG does not imply end-to-end zero-copy.
-- Upstream `cinemore/rife-metal` is pinned to
-  `1fef4869a44fca32848102b9f6a774a20eb50db6` (0.1.7/model 4.26). Its code is
-  unchanged; preparation only supplies a minimal library package manifest and
-  the matching shader resource. Dependencies/build products are gitignored.
+- `src/` owns CLI validation, rational scheduling, output naming, compressed
+  remux/audio mux, atomic publication and reporting.
+- `runtime/` owns model parsing, all float16 NHWC/HWIO graphs, five IFBlock
+  stages, cached frame features, Metal dispatch, pixel-buffer conversion,
+  hardware decode/encode and the versioned C compatibility interface.
+- The existing `metal-bridge` supplies the shared Metal device/queue, graph
+  device, shape helpers, binary16 utilities and the common Apple binding
+  versions. RIFE builds its float16 graphs directly: the existing F32 resident
+  operations have different precision/layout contracts. The port follows the
+  stage/shape/rounding validation practices used by SeedVR2 and the Topaz ports.
+- VideoToolbox decode is hardware-required and verified. A bounded three-frame
+  queue overlaps decode with inference/encoding. CVMetalTexture views let Metal
+  consume and produce pixel buffers directly. Padding/cropping and RGB16 host
+  conversion remain memory operations; they are not end-to-end zero-copy.
+  Padding/cropping use serial row copies; RGB16 plugin conversion uses Rayon.
+- Adjacent-frame encoder features, compiled graphs and buffers are retained.
+  Batched phases reuse those features. Reset clears history without reloading
+  the model. Legacy stateless pair calls use separate frame-cache slots without
+  changing the streamed history or duplicating the compiled model.
+- The original timestep midpoint rounding and the backend's probed half-add
+  rounding are preserved. GPU commands drain before an error can permit buffer
+  reuse, and temporary Apple objects are bounded by per-call autorelease pools.
+- Public `cinemore/rife-metal` assets remain pinned to commit
+  `1fef4869a44fca32848102b9f6a774a20eb50db6` (0.1.7/model 4.26). Every tensor's
+  name, dtype, shape and range is checked before graph creation. No Topaz model
+  assets or proprietary runtime components are required.
+
+`reference/swift/` retains the pre-port source as an oracle only. It is outside
+the production build. [VALIDATION.md](VALIDATION.md) distinguishes exact pixel
+parity, complete-video checks and sustained performance measurements.
 
 `--stats FILE` (`--report FILE`) writes frame counts, verified hardware flags,
 model path, full wall time, and stage times. Stages overlap; do not add them.
@@ -112,7 +131,7 @@ bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured che
 
 ## In-memory host interface
 
-The native library also exports `rm_pair_open_v1`, `rm_pair_run_v1` and
+The Rust runtime library exports `rm_pair_open_v1`, `rm_pair_run_v1` and
 `rm_pair_close_v1` for the external Abner RIFE Metal plugin. Each context retains
 one model/graph cache and two input buffers. It accepts packed full-range RGB16
 SDR Rec.709, rounds to 8-bit BGRA for RIFE, and expands the generated BGRA result
@@ -137,4 +156,34 @@ only when this left frame is exactly the preceding batch's right frame; otherwis
 use zero to rebase. This caches encoder features and converts the right input
 once per interval, regardless of phase count. Reset discards temporal cache
 validity while retaining the loaded model, graph and allocations. Old version 1
-symbols remain available. RGB conversions use up to sixteen parallel row groups.
+symbols remain available. RGB conversions use the existing Rayon worker pool across rows.
+
+## Rebuild the Swift reference and compare
+
+The optional reference build needs Swift 6.2+ and the pre-port Git commit
+`8033e18`. It builds that source in a temporary tree and saves an independent
+runtime under the ignored `reference/runtime/` directory.
+
+```sh
+./reference/build-swift.sh
+RIFE_SWIFT_REFERENCE="$PWD/reference/runtime" \
+RIFE_METAL_RESOURCES="$PWD/reference/runtime" \
+RIFE_PARITY_FULL_SIZE=1 \
+cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture --test-threads=1
+python3 tests/compare_runtimes.py input.mp4 \
+  --reference reference/runtime/rife-metal-rs \
+  --candidate target/release/rife-metal-rs --report parity.json
+```
+
+The default test suite marks the oracle-dependent tests ignored; the explicit
+command above executes them. Full-size parity covers 1080p/4K, all three tiers,
+multiple phases, feature caching, padding, reset and v1/v2 call interleaving.
+The video comparison checks every decoded output frame across HEVC, ProRes
+and AV1; it does not equate differing container metadata with pixel differences.
+
+`tests/bench_runtimes.py` runs the same compiled Abner throughput driver against
+each dylib, one minute per size/tier after warmup. `tests/bench_video_runtimes.py`
+also measures complete hardware decode→RIFE→HEVC jobs on looped real-video
+fixtures. Their help lists the required paths. Encoding is excluded from the
+first benchmark and included in the second. Raw results and scope are linked
+from [VALIDATION.md](VALIDATION.md).
