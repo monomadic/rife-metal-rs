@@ -127,3 +127,14 @@ beside the dylib. No media decoding, encoding or files are used by this API.
 
 Re-run `./install.sh` to make this interface available to plugins. The video CLI
 continues to use its existing resident streaming interface.
+
+The plugin's version 2 interface adds `rm_pair_batch_v2` and `rm_pair_reset_v2`.
+`batch` accepts the context, left/right RGB16 pointers, a pointer/count of phases,
+a reuse flag, an array of caller-owned output RGB16 pointers (one per phase),
+and an error buffer/capacity. It returns 1/0 like `run`. At most 16 phases are
+accepted. All pointers must cover their declared lengths and geometry. Set reuse
+only when this left frame is exactly the preceding batch's right frame; otherwise
+use zero to rebase. This caches encoder features and converts the right input
+once per interval, regardless of phase count. Reset discards temporal cache
+validity while retaining the loaded model, graph and allocations. Old version 1
+symbols remain available. RGB conversions use up to sixteen parallel row groups.
