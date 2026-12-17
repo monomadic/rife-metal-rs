@@ -3,7 +3,8 @@
 //! `Factory::output_rate` and frames are emitted on that grid, counted in a 1/rate
 //! time base; frames that land on a source frame are the source frame, untouched.
 use abner_processor_api::{
-    Cancellation, Descriptor, Factory, Frame, Preset, Progress, Rate, Result, Session,
+    Cancellation, Descriptor, Factory, Frame, FrameProgress, FrameProgressReporter, Preset,
+    Progress, ProgressReporter, Rate, Result, Session,
 };
 use abner_processor_api::{Capabilities, Category, InputRequirement, Role};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,14 @@ use serde::{Deserialize, Serialize};
 pub fn factories() -> Vec<Box<dyn Factory>> {
     vec![Box::new(Interpolate)]
 }
+
+/// The one phase name of steady work, in frame reports and between calls alike,
+/// so a host that logs phase changes logs one line per render, not per frame.
+const WORKING: &str = "Interpolating";
+/// Frame progress is reported at most this often. Cancellation is checked at every
+/// step regardless; a call shorter than this reports nothing, so a fast clip does not
+/// fill a line-per-change log with steps nobody could read.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -270,7 +279,13 @@ impl Factory for Interpolate {
         if !(16..=8192).contains(&w) || !(16..=4320).contains(&h) {
             return Err("RIFE needs 16..8192 x 16..4320 frames".into());
         }
-        Ok(Box::new(RifeSession {
+        Ok(Box::new(RifeSession::new(w, h, settings)?))
+    }
+}
+
+impl RifeSession {
+    fn new(w: usize, h: usize, settings: Settings) -> Result<Self> {
+        Ok(RifeSession {
             rife: Rife::open(w, h, &settings.tier)?,
             settings,
             w,
@@ -282,9 +297,12 @@ impl Factory for Interpolate {
             finished: false,
             failed: false,
             completed: 0,
+            generated: 0,
             reporter: None,
+            frame_reporter: None,
+            report_every: REPORT_EVERY,
             cancel: Cancellation::default(),
-        }))
+        })
     }
 }
 
@@ -306,21 +324,42 @@ impl Rife {
         self.pair.reset();
         self.cached_right = None;
     }
+    #[cfg(test)]
     fn run(&mut self, a: &Frame, b: &Frame, phase: f32) -> Result<Vec<u16>> {
-        Ok(self.run_many(a, b, &[phase])?.remove(0))
+        Ok(self.run_many(a, b, &[phase], &mut |_, _| Ok(()))?.remove(0))
     }
-    fn run_many(&mut self, a: &Frame, b: &Frame, phases: &[f32]) -> Result<Vec<Vec<u16>>> {
+    /// Every phase between `a` and `b`. `step(done, total)` is called before
+    /// the first GPU step (`done` 0) and after each (every network stage of
+    /// every phase); an error from it stops the batch between steps and is
+    /// returned as is.
+    fn run_many(
+        &mut self,
+        a: &Frame,
+        b: &Frame,
+        phases: &[f32],
+        step: &mut dyn FnMut(u64, u64) -> Result<()>,
+    ) -> Result<Vec<Vec<u16>>> {
         if phases.is_empty() {
             self.cached_right = None;
             return Ok(vec![]);
         }
-        let mut outputs: Vec<Vec<u16>> = phases.iter().map(|_| vec![0; a.pixels.len()]).collect();
-        let mut slices: Vec<&mut [u16]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
         let reuse = self.cached_right == Some((a.pts, a.time_base));
         let left = (!reuse).then_some(a.pixels.as_slice());
-        if let Err(e) = self.pair.batch(left, &b.pixels, phases, &mut slices) {
+        let mut outputs: Vec<Vec<u16>> = phases.iter().map(|_| vec![0; a.pixels.len()]).collect();
+        let mut slices: Vec<&mut [u16]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
+        // The step's own error text survives the runtime's error chain unchanged.
+        let mut stopped = None;
+        let result =
+            self.pair
+                .batch_with(left, &b.pixels, phases, &mut slices, &mut |done, total| {
+                    step(done as u64, total as u64).map_err(|e| {
+                        stopped = Some(e.clone());
+                        anyhow::anyhow!(e)
+                    })
+                });
+        if let Err(e) = result {
             self.cached_right = None;
-            return Err(format!("{e:#}"));
+            return Err(stopped.unwrap_or_else(|| format!("{e:#}")));
         }
         self.cached_right = Some((b.pts, b.time_base));
         Ok(outputs)
@@ -350,8 +389,12 @@ struct RifeSession {
     finished: bool,
     failed: bool,
     completed: u64,
+    /// Output frames the model synthesized (the rest are source frames).
+    generated: u64,
     cancel: Cancellation,
-    reporter: Option<abner_processor_api::ProgressReporter>,
+    reporter: Option<ProgressReporter>,
+    frame_reporter: Option<FrameProgressReporter>,
+    report_every: std::time::Duration,
 }
 fn same(f: &Frame, pixels: Vec<u16>) -> Frame {
     Frame {
@@ -364,6 +407,40 @@ fn same(f: &Frame, pixels: Vec<u16>) -> Frame {
     }
 }
 impl RifeSession {
+    /// Synthesize `phases` between `a` and `b` for a call that returns `frames`
+    /// outputs, reporting each GPU step as the call's frame progress and
+    /// stopping between steps once cancelled.
+    fn interpolate(
+        &mut self,
+        a: &Frame,
+        b: &Frame,
+        phases: &[f32],
+        frames: u64,
+    ) -> Result<Vec<Vec<u16>>> {
+        let cancel = self.cancel.clone();
+        let reporter = self.frame_reporter.clone();
+        let every = self.report_every;
+        let mut last = std::time::Instant::now();
+        let out = self.rife.run_many(a, b, phases, &mut |done, total| {
+            cancel.check()?;
+            // The last step needs no report: the host finishes the frame on return.
+            if let Some(r) = reporter
+                .as_ref()
+                .filter(|_| done < total && last.elapsed() >= every)
+            {
+                last = std::time::Instant::now();
+                r(FrameProgress {
+                    phase: WORKING.into(),
+                    completed: done,
+                    total,
+                    frames,
+                });
+            }
+            Ok(())
+        })?;
+        self.generated += out.len() as u64;
+        Ok(out)
+    }
     fn push(&mut self, input: Frame) -> Result<Vec<Frame>> {
         self.cancel.check()?;
         if self.failed {
@@ -402,43 +479,17 @@ impl RifeSession {
                             "timestamp spacing cannot be represented as a RIFE phase".into()
                         );
                     }
-                    if let Some(report) = &self.reporter {
-                        report(Progress {
-                            phase: "Interpolating frame".into(),
-                            completed: 0,
-                            total: None,
-                        });
-                    }
-                    let pixels = self.rife.run(a, &input, phase)?;
-                    if let Some(report) = &self.reporter {
-                        report(Progress {
-                            phase: "Interpolating frame".into(),
-                            completed: 1,
-                            total: Some(1),
-                        });
-                    }
-                    out.push(same(mid, pixels));
-                    self.held.remove(0);
+                    let a = self.held.remove(0);
+                    let pixels = self.interpolate(&a, &input, &[phase], 1)?.remove(0);
+                    out.push(same(&self.held[0], pixels));
                 }
                 self.held.push(input);
             }
             Mode::InBetween => {
                 if let Some(prev) = self.held.pop() {
-                    if let Some(report) = &self.reporter {
-                        report(Progress {
-                            phase: "Interpolating frame".into(),
-                            completed: 0,
-                            total: None,
-                        });
-                    }
-                    let pixels = self.rife.run(&prev, &input, self.settings.phase)?;
-                    if let Some(report) = &self.reporter {
-                        report(Progress {
-                            phase: "Interpolating frame".into(),
-                            completed: 1,
-                            total: Some(1),
-                        });
-                    }
+                    let pixels = self
+                        .interpolate(&prev, &input, &[self.settings.phase], 1)?
+                        .remove(0);
                     out.push(same(&prev, pixels));
                 }
                 self.held.push(input);
@@ -513,10 +564,10 @@ impl RifeSession {
             }
         }
         self.cancel.check()?;
-        let mut pixels = if let Some(b) = b {
-            self.rife.run_many(a, b, &phases)?
-        } else {
-            vec![]
+        let frames = (to - from) as u64;
+        let mut pixels = match b {
+            Some(b) => self.interpolate(a, b, &phases, frames)?,
+            None => vec![],
         }
         .into_iter();
         self.cancel.check()?;
@@ -554,13 +605,18 @@ impl Session for RifeSession {
         self.finished = false;
         self.failed = false;
         self.completed = 0;
+        self.generated = 0;
         self.reporter = None;
+        self.frame_reporter = None;
         self.cancel = Cancellation::default();
         true
     }
 
-    fn set_progress_reporter(&mut self, reporter: abner_processor_api::ProgressReporter) {
+    fn set_progress_reporter(&mut self, reporter: ProgressReporter) {
         self.reporter = Some(reporter);
+    }
+    fn set_frame_progress_reporter(&mut self, reporter: FrameProgressReporter) {
+        self.frame_reporter = Some(reporter);
     }
     fn process(&mut self, input: Frame) -> Result<Vec<Frame>> {
         let result = self.push(input);
@@ -578,6 +634,10 @@ impl Session for RifeSession {
         if result.is_err() {
             self.failed = true;
             self.held.clear();
+        }
+        // The closing summary (or why it stopped), whichever mode ran.
+        if let Some(report) = &self.reporter {
+            report(self.progress());
         }
         result
     }
@@ -633,25 +693,28 @@ impl RifeSession {
             .filter(|_| !single_passthrough);
         let out: Vec<Frame> = last.into_iter().collect();
         self.completed += out.len() as u64;
-        if let Some(report) = &self.reporter {
-            report(self.progress());
-        }
         Ok(out)
     }
     fn status(&self) -> Progress {
         Progress {
             phase: if self.cancel.check().is_err() {
-                "cancelled"
+                "cancelled".into()
             } else if self.failed {
-                "failed"
+                "failed".into()
             } else if self.finished {
-                "complete"
-            } else if self.held.len() < 2 {
-                "Waiting for neighbouring frames"
+                format!(
+                    "Complete · {} of {} frames interpolated",
+                    self.generated, self.completed
+                )
+            } else if match self.settings.mode {
+                // A retime can pass source frames through without synthesizing any.
+                Mode::Retime => self.completed == 0,
+                _ => self.generated == 0,
+            } {
+                "Waiting for the next frame".into()
             } else {
-                "Processing frames"
-            }
-            .into(),
+                WORKING.into()
+            },
             completed: self.completed,
             total: self.finished.then_some(self.completed),
         }
@@ -687,28 +750,74 @@ mod tests {
             .create(128, 64, &serde_json::json!({"mode": mode}))
             .expect("RIFE Metal installed on this Mac")
     }
+    /// A session that reports every step, unthrottled, to observe them all.
+    fn stepped(settings: serde_json::Value) -> Box<dyn Session> {
+        paced(settings, std::time::Duration::ZERO)
+    }
+    fn paced(settings: serde_json::Value, every: std::time::Duration) -> Box<dyn Session> {
+        let mut s = RifeSession::new(128, 64, serde_json::from_value(settings).unwrap()).unwrap();
+        s.report_every = every;
+        Box::new(s)
+    }
     #[test]
-    fn progress_reports_actual_frame_work() {
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = events.clone();
-        let mut s = session("leave-one-out");
-        s.set_progress_reporter(std::sync::Arc::new(move |p| {
-            captured.lock().unwrap().push(p)
-        }));
+    fn steps_inside_the_report_interval_are_not_reported() {
+        use std::sync::{Arc, Mutex};
+        let frames = Arc::new(Mutex::new(0));
+        let captured = frames.clone();
+        // Cancellation still runs at every step; only the reports are spaced out.
+        let mut s = paced(
+            serde_json::json!({"mode": "in-between"}),
+            std::time::Duration::from_secs(3600),
+        );
+        s.set_frame_progress_reporter(Arc::new(move |_| *captured.lock().unwrap() += 1));
         for i in 0..3 {
             s.process(frame(i, 128, 64)).unwrap();
         }
-        // These events arrived from inside process(), before finish().
-        let events = events.lock().unwrap();
-        assert!(
-            events
+        assert_eq!(*frames.lock().unwrap(), 0);
+    }
+    #[test]
+    fn progress_reports_actual_frame_work() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let (captured, captured_frames) = (events.clone(), frames.clone());
+        let mut s = stepped(serde_json::json!({"mode": "leave-one-out"}));
+        s.set_progress_reporter(Arc::new(move |p| captured.lock().unwrap().push(p)));
+        s.set_frame_progress_reporter(Arc::new(move |p| captured_frames.lock().unwrap().push(p)));
+        for i in 0..4 {
+            s.process(frame(i, 128, 64)).unwrap();
+        }
+        s.finish().unwrap();
+        // Each rebuilt frame: both neighbours' features, then each network stage
+        // of the phase, reported before each GPU step; the last is the return.
+        let frames = frames.lock().unwrap();
+        let per_phase = Rife::open(128, 64, "hq").unwrap().pair.steps_per_phase() as u64;
+        let call: Vec<_> = (0..2 + per_phase).map(|k| (k, 2 + per_phase)).collect();
+        assert_eq!(
+            frames
                 .iter()
-                .any(|p| p.phase == "Interpolating frame" && p.total.is_none())
+                .map(|p| (p.completed, p.total))
+                .collect::<Vec<_>>(),
+            [call.clone(), call].concat()
         );
         assert!(
-            events.iter().any(|p| p.phase == "Interpolating frame"
-                && p.completed == 1
-                && p.total == Some(1))
+            frames
+                .iter()
+                .all(|p| p.phase == "Interpolating" && p.frame_count() == 1)
+        );
+        // Between calls the phase only says whether work has started, so a host
+        // that logs phase changes logs a line per render, not per frame.
+        let events = events.lock().unwrap();
+        let phases: Vec<&str> = events.iter().map(|p| p.phase.as_str()).collect();
+        assert_eq!(
+            phases,
+            [
+                "Waiting for the next frame",
+                "Waiting for the next frame",
+                "Interpolating",
+                "Interpolating",
+                "Complete · 2 of 4 frames interpolated"
+            ]
         );
         assert!(matches!(
             Interpolate.capabilities().input,
@@ -717,6 +826,58 @@ mod tests {
                 after: 1
             }
         ));
+    }
+    #[test]
+    fn retime_progress_counts_every_frame_the_call_returns() {
+        use std::sync::{Arc, Mutex};
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let captured = frames.clone();
+        let mut s = stepped(serde_json::json!({"mode": "retime", "target": "4x"}));
+        s.set_frame_progress_reporter(Arc::new(move |p| captured.lock().unwrap().push(p)));
+        assert_eq!(run(s, 3).len(), 12);
+        // 4 outputs per pair; the first pair also reads the left frame, the second
+        // reuses its features.
+        let frames = frames.lock().unwrap();
+        let per_phase = Rife::open(128, 64, "hq").unwrap().pair.steps_per_phase() as u64;
+        let call = |total: u64| (0..total).map(move |k| (k, total));
+        assert_eq!(
+            frames
+                .iter()
+                .map(|p| (p.completed, p.total))
+                .collect::<Vec<_>>(),
+            call(2 + 3 * per_phase)
+                .chain(call(1 + 3 * per_phase))
+                .collect::<Vec<_>>()
+        );
+        assert!(frames.iter().all(|p| p.frame_count() == 4));
+    }
+    #[test]
+    fn cancelling_mid_call_stops_before_the_next_step() {
+        use std::sync::{Arc, Mutex};
+        let mut s = stepped(serde_json::json!({"mode": "retime", "target": "4x"}));
+        s.configure_input_rate([24, 1]).unwrap();
+        let token = s.cancellation();
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let seen = steps.clone();
+        // Cancel from inside the call, after the first GPU step.
+        s.set_frame_progress_reporter(Arc::new(move |p| {
+            seen.lock().unwrap().push(p.completed);
+            if p.completed == 1 {
+                token.cancel();
+            }
+        }));
+        s.process(frame(0, 128, 64)).unwrap();
+        let err = s.process(frame(1, 128, 64)).err().unwrap();
+        assert_eq!(err, "processor cancelled");
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [0, 1],
+            "no step ran after the cancel"
+        );
+        assert_eq!(s.progress().phase, "cancelled");
+        // The session is reusable after a reset, from a clean feature cache.
+        assert!(s.reset());
+        assert_eq!(run(s, 3).len(), 12);
     }
     fn run(mut s: Box<dyn Session>, n: i64) -> Vec<Frame> {
         s.configure_input_rate([24, 1]).unwrap();
@@ -1005,7 +1166,9 @@ mod tests {
                 for (n, p) in b.pixels.iter_mut().enumerate() {
                     *p = ((n * 7919 + (i + 1) as usize * 313) % 65536) as u16;
                 }
-                let out = engine.run_many(&a, &b, &[0.2, 0.5, 0.8]).unwrap();
+                let out = engine
+                    .run_many(&a, &b, &[0.2, 0.5, 0.8], &mut |_, _| Ok(()))
+                    .unwrap();
                 for (pixels, phase) in out.iter().zip([0.2, 0.5, 0.8]) {
                     let reference = engine.reference(&a, &b, phase).unwrap();
                     let max = pixels
@@ -1023,10 +1186,40 @@ mod tests {
             engine.reset();
             let a = frame(0, 130, 66);
             let b = frame(1, 130, 66);
-            assert!(!engine.run_many(&a, &b, &[0.5]).unwrap().is_empty());
+            assert!(
+                !engine
+                    .run_many(&a, &b, &[0.5], &mut |_, _| Ok(()))
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
+    #[test]
+    fn stepped_batches_are_bit_identical_to_whole_ones() {
+        // Stepping commits each network stage on its own; the arithmetic must not change.
+        let (w, h) = (130, 66);
+        let a = frame(0, w, h);
+        let b = frame(1, w, h);
+        let phases = [0.25, 0.5, 0.75];
+        let mut stepped = Rife::open(w, h, "hq").unwrap();
+        let mut steps = 0;
+        let got = stepped
+            .run_many(&a, &b, &phases, &mut |_, _| {
+                steps += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(steps > 2 + phases.len(), "each phase reports its stages");
+        let mut whole = Rife::open(w, h, "hq").unwrap();
+        let mut expected: Vec<Vec<u16>> = phases.iter().map(|_| vec![0; a.pixels.len()]).collect();
+        let mut slices: Vec<&mut [u16]> = expected.iter_mut().map(Vec::as_mut_slice).collect();
+        whole
+            .pair
+            .batch(Some(&a.pixels), &b.pixels, &phases, &mut slices)
+            .unwrap();
+        assert!(got == expected);
+    }
     #[test]
     fn missing_nominal_rate_and_tail_overflow_fail_cleanly() {
         let settings = serde_json::json!({"mode":"retime","target":"60"});

@@ -388,9 +388,34 @@ impl Engine {
             .collect()
     }
     pub fn push_pixels(&mut self, image: &Image, phases: &[f32]) -> Result<Vec<Image>> {
-        objc2::rc::autoreleasepool(|_| self.push_inner(image, phases))
+        objc2::rc::autoreleasepool(|_| self.push_inner(image, phases, None))
     }
-    fn push_inner(&mut self, image: &Image, phases: &[f32]) -> Result<Vec<Image>> {
+    /// Steps one phase takes in [`push_pixels_with`](Self::push_pixels_with):
+    /// one per network stage.
+    pub fn steps_per_phase(&self) -> usize {
+        self.stages.len()
+    }
+    /// [`push_pixels`](Self::push_pixels) that calls `step` once the frame's
+    /// features are on the GPU and again after each network stage of each
+    /// phase, with the count of steps done (1 + phases ×
+    /// [`steps_per_phase`](Self::steps_per_phase) in all). An error from `step` stops
+    /// the push there and is returned; call [`reset`](Self::reset) afterwards,
+    /// as after any failed push. Each step is its own command buffer, so a
+    /// caller can stop between them (cancellation) and report real progress.
+    pub fn push_pixels_with(
+        &mut self,
+        image: &Image,
+        phases: &[f32],
+        step: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Vec<Image>> {
+        objc2::rc::autoreleasepool(|_| self.push_inner(image, phases, Some(step)))
+    }
+    fn push_inner(
+        &mut self,
+        image: &Image,
+        phases: &[f32],
+        mut step: Option<&mut dyn FnMut(usize) -> Result<()>>,
+    ) -> Result<Vec<Image>> {
         ensure!(
             image.dimensions() == (self.w, self.h),
             "input geometry changed"
@@ -419,14 +444,17 @@ impl Engine {
             self.has_prev = true;
             return Ok(vec![]);
         }
-        let multi = phases.len() > 1;
-        if multi {
+        // One phase without a step callback shares the features' command buffer.
+        if phases.len() > 1 || step.is_some() {
             cb.finish()?;
+            if let Some(step) = step.as_mut() {
+                step(1)?;
+            }
             cb = self.gpu.command()?;
         }
         let mut outputs = Vec::new();
         let mut first_command = Some(cb);
-        for &phase in phases {
+        for (k, &phase) in phases.iter().enumerate() {
             let cb = match first_command.take() {
                 Some(cb) => cb,
                 None => self.gpu.command()?,
@@ -441,14 +469,37 @@ impl Engine {
             }
             let output = Image::allocate(self.pw, self.ph)?;
             let output_view = self.cache.view(&output)?;
-            self.infer(&cb, curr, &output_view.texture)?;
+            // Steps: the features, then each stage of each phase.
+            let stages = self.stages.len();
+            let base = 1 + k * stages;
+            let polling = step.is_some();
+            let mut stage_done = |j: usize| match step.as_mut() {
+                Some(step) => step(base + j),
+                None => Ok(()),
+            };
+            let between: Option<&mut dyn FnMut(usize) -> Result<()>> =
+                polling.then_some(&mut stage_done);
+            let cb = self.infer(cb, curr, &output_view.texture, between)?;
             cb.finish()?;
+            if let Some(step) = step.as_mut() {
+                step(base + stages)?;
+            }
             outputs.push(output.crop(self.w, self.h)?);
         }
         self.prev = curr;
         Ok(outputs)
     }
-    fn infer(&self, cb: &Command, curr: usize, output: &Texture) -> Result<()> {
+    /// Encode one phase's network into `cb`. With `between`, each stage but the
+    /// last is committed and waited for on its own and `between(stages done)` runs
+    /// after it, so a caller can stop mid-phase; the command buffer left to finish
+    /// is returned either way.
+    fn infer(
+        &self,
+        mut cb: Command,
+        curr: usize,
+        output: &Texture,
+        mut between: Option<&mut dyn FnMut(usize) -> Result<()>>,
+    ) -> Result<Command> {
         let (g, p) = (&self.gpu, &self.pool);
         let (w, h) = (self.iw, self.ih);
         let rgb = [1, h, w, 3];
@@ -485,7 +536,7 @@ impl Engine {
             };
             if i == 0 {
                 stage.encode(
-                    cb,
+                    &cb,
                     &inputs,
                     &[
                         data(&p.flow[0], &f4),
@@ -495,7 +546,7 @@ impl Engine {
                 );
             } else {
                 stage.encode(
-                    cb,
+                    &cb,
                     &inputs,
                     &[
                         data(&p.raw_flow, &f4),
@@ -505,7 +556,7 @@ impl Engine {
                 );
                 if let Some(rounding) = self.rounding {
                     g.dispatch(
-                        cb,
+                        &cb,
                         "rifeAccumulateFlowMaskRNA",
                         w,
                         h,
@@ -522,12 +573,12 @@ impl Engine {
                     )?;
                 } else {
                     self.add_flow.encode(
-                        cb,
+                        &cb,
                         &[data(&p.flow[acc], &f4), data(&p.raw_flow, &f4)],
                         &[data(&p.flow[1 - acc], &f4)],
                     );
                     self.add_mask.encode(
-                        cb,
+                        &cb,
                         &[data(&p.mask[acc], &mask), data(&p.raw_mask, &mask)],
                         &[data(&p.mask[1 - acc], &mask)],
                     );
@@ -539,7 +590,7 @@ impl Engine {
                 continue;
             }
             g.dispatch(
-                cb,
+                &cb,
                 "rifeFlowSplit",
                 w,
                 h,
@@ -549,7 +600,7 @@ impl Engine {
             )?;
             for side in 0..2 {
                 g.dispatch(
-                    cb,
+                    &cb,
                     "rifeBackwardWarp",
                     w,
                     h,
@@ -558,7 +609,7 @@ impl Engine {
                     &[],
                 )?;
                 g.dispatch(
-                    cb,
+                    &cb,
                     "rifeRGBATexToRGBBuf",
                     w,
                     h,
@@ -567,7 +618,7 @@ impl Engine {
                     &[],
                 )?;
                 g.dispatch(
-                    cb,
+                    &cb,
                     "rifeBackwardWarp",
                     w,
                     h,
@@ -576,7 +627,7 @@ impl Engine {
                     &[],
                 )?;
                 g.dispatch(
-                    cb,
+                    &cb,
                     "rifeRGBATexTo4ChBuf",
                     w,
                     h,
@@ -585,10 +636,15 @@ impl Engine {
                     &[],
                 )?;
             }
+            if let Some(between) = between.as_mut() {
+                cb.finish()?;
+                between(i + 1)?;
+                cb = self.gpu.command()?;
+            }
         }
         if self.scale != 1.0 {
             g.dispatch(
-                cb,
+                &cb,
                 "rifeFlowUpsampleSplit",
                 self.pw,
                 self.ph,
@@ -601,7 +657,7 @@ impl Engine {
             )?;
         } else {
             g.dispatch(
-                cb,
+                &cb,
                 "rifeFlowSplit",
                 self.pw,
                 self.ph,
@@ -612,7 +668,7 @@ impl Engine {
         }
         for side in 0..2 {
             g.dispatch(
-                cb,
+                &cb,
                 "rifeBackwardWarpToBuffer",
                 self.pw,
                 self.ph,
@@ -623,7 +679,7 @@ impl Engine {
         }
         if self.scale == 1.0 {
             g.dispatch(
-                cb,
+                &cb,
                 "rifeBlendAndPack",
                 self.pw,
                 self.ph,
@@ -633,7 +689,7 @@ impl Engine {
             )?;
         } else {
             g.dispatch(
-                cb,
+                &cb,
                 "rifeBlendUpsampleMaskAndPack",
                 self.pw,
                 self.ph,
@@ -642,7 +698,7 @@ impl Engine {
                 &[(3, bytes(&[w as u32, h as u32]))],
             )?;
         }
-        Ok(())
+        Ok(cb)
     }
 }
 

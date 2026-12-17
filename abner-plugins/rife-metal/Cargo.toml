@@ -7,6 +7,7 @@ description = "RIFE 4.26 frame interpolation as an Abner processor, on this repo
 
 [dependencies]
 abner-processor-api = { git = "https://github.com/monomadic/abner", rev = "2b0b50e6c4bffc85669063952d318e3359f6cdb1" }
+anyhow = "1"
 rife = { package = "rife-runtime", path = "../../runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

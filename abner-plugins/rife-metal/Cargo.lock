@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "abner-processing",
  "abner-processor-api",
+ "anyhow",
  "rife-runtime",
  "serde",
  "serde_json",

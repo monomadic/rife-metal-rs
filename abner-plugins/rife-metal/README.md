@@ -56,8 +56,17 @@ precision. Pass-through frames retain original samples. Geometry is limited to
 16–8192 by 16–4320, with internal model padding. Dimensions/time base cannot
 change mid-session and timestamps must increase. Recreate sessions at cuts,
 seeks or settings changes. Abner resets sessions between ranges/renders while
-retaining the model and allocated stream buffers. Cancellation is checked around inference; in-flight
-GPU work completes before cancellation returns. Errors terminate the session.
+retaining the model and allocated stream buffers. Errors terminate the session.
+
+Cancellation is checked between GPU steps: each frame's features and each
+network stage of each phase run as their own command buffer (outputs are
+bit-identical to the unstepped batch), so a cancel waits for at most one stage.
+Measured 2026-12-17 (M4 Pro, macOS 26.5), cancel to return: at most 17 ms at
+1080p 2x and 85 ms at 4K 4x, against 78 ms and 865 ms when it was checked only
+around inference. Frame progress counts the same steps, at most one report per
+100 ms. The phase reads `Interpolating` while working and between calls
+(`Waiting for the next frame` before the first pair) and, at the end of the
+stream, `Complete · N of M frames interpolated`.
 
 ## Validation
 

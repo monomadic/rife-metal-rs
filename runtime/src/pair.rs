@@ -31,6 +31,11 @@ impl Pair {
         self.engine.reset();
     }
 
+    /// GPU steps each phase of [`batch_with`](Self::batch_with) reports.
+    pub fn steps_per_phase(&self) -> usize {
+        self.engine.steps_per_phase()
+    }
+
     /// Samples in one packed RGB16 frame of this geometry.
     pub fn frame_len(&self) -> usize {
         self.w * self.h * 3
@@ -47,7 +52,27 @@ impl Pair {
         phases: &[f32],
         outputs: &mut [&mut [u16]],
     ) -> Result<()> {
-        let result = self.batch_inner(a, b, phases, outputs);
+        let result = self.batch_inner(a, b, phases, outputs, None);
+        if result.is_err() {
+            self.engine.reset();
+        }
+        result
+    }
+
+    /// [`batch`](Self::batch) that calls `step(0, total)` first and
+    /// `step(done, total)` after each GPU step: the left frame's features (when `a` is given), the right frame's,
+    /// then each network stage of each phase. `total` is fixed for the call. An error from `step`
+    /// stops the batch before the next step and is returned, discarding the
+    /// cached features as any failure does: how a host cancels mid-batch.
+    pub fn batch_with(
+        &mut self,
+        a: Option<&[u16]>,
+        b: &[u16],
+        phases: &[f32],
+        outputs: &mut [&mut [u16]],
+        step: &mut dyn FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let result = self.batch_inner(a, b, phases, outputs, Some(step));
         if result.is_err() {
             self.engine.reset();
         }
@@ -60,23 +85,43 @@ impl Pair {
         b: &[u16],
         phases: &[f32],
         outputs: &mut [&mut [u16]],
+        mut step: Option<&mut dyn FnMut(usize, usize) -> Result<()>>,
     ) -> Result<()> {
         let len = self.frame_len();
-        ensure!(b.len() == len && a.is_none_or(|a| a.len() == len), "frame size mismatch");
+        ensure!(
+            b.len() == len && a.is_none_or(|a| a.len() == len),
+            "frame size mismatch"
+        );
         ensure!(phases.len() <= 16, "at most 16 phases per pair");
         ensure!(outputs.len() == phases.len(), "one output per phase");
-        ensure!(outputs.iter().all(|o| o.len() == len), "output size mismatch");
+        ensure!(
+            outputs.iter().all(|o| o.len() == len),
+            "output size mismatch"
+        );
         ensure!(
             phases.iter().all(|&p| p.is_finite() && p > 0.0 && p < 1.0),
             "invalid phases"
         );
+        let base = usize::from(a.is_some());
+        let total = base + 1 + phases.len() * self.engine.steps_per_phase();
+        if let Some(step) = step.as_mut() {
+            step(0, total)?;
+        }
         if let Some(a) = a {
             self.engine.reset();
             self.left.fill_rgb16(a)?;
             self.engine.push_pixels(&self.left, &[])?;
+            if let Some(step) = step.as_mut() {
+                step(1, total)?;
+            }
         }
         self.right.fill_rgb16(b)?;
-        let generated = self.engine.push_pixels(&self.right, phases)?;
+        let generated = match step {
+            Some(step) => self
+                .engine
+                .push_pixels_with(&self.right, phases, &mut |done| step(base + done, total))?,
+            None => self.engine.push_pixels(&self.right, phases)?,
+        };
         ensure!(generated.len() == phases.len(), "unexpected output count");
         for (frame, dst) in generated.iter().zip(outputs.iter_mut()) {
             frame.rgb16_into(dst)?;
@@ -87,7 +132,10 @@ impl Pair {
     /// Interpolate one isolated pair, without touching the streaming cache.
     pub fn run(&mut self, a: &[u16], b: &[u16], phase: f32, out: &mut [u16]) -> Result<()> {
         let len = self.frame_len();
-        ensure!(a.len() == len && b.len() == len && out.len() == len, "frame size mismatch");
+        ensure!(
+            a.len() == len && b.len() == len && out.len() == len,
+            "frame size mismatch"
+        );
         self.left.fill_rgb16(a)?;
         self.right.fill_rgb16(b)?;
         self.engine
