@@ -38,6 +38,11 @@ pub fn resources() -> Result<(PathBuf, PathBuf)> {
                 roots.push(parent.to_path_buf());
             }
         }
+        // A host that links this crate statically (the Abner plugin) finds the
+        // installed resources here.
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/libexec/rife-metal-rs"));
+        }
     }
     for root in roots {
         let model = root.join("RifeMetal_RifeMetal.bundle/Contents/Resources/rife-v4.26.rmw");
@@ -47,7 +52,7 @@ pub fn resources() -> Result<(PathBuf, PathBuf)> {
             return Ok((model, shader));
         }
     }
-    anyhow::bail!("RIFE resources missing beside runtime; reinstall or set RIFE_METAL_RESOURCES")
+    anyhow::bail!("RIFE resources missing; run rife-metal-rs ./install.sh or set RIFE_METAL_RESOURCES")
 }
 use std::os::unix::ffi::OsStrExt;
 fn c_string(s: &str) -> *mut c_char {
@@ -69,13 +74,7 @@ fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| anyhow::anyhow!("Rust runtime panicked; discard session"))?
 }
-struct Pair {
-    engine: Engine,
-    w: usize,
-    h: usize,
-    left: Image,
-    right: Image,
-}
+use crate::pair::Pair;
 /// # Safety
 /// Handles must be live and of the matching exported type; arrays and strings
 /// must cover their declared lengths/geometry, outputs must be writable, and
@@ -88,17 +87,7 @@ pub unsafe extern "C" fn rm_pair_open_v1(
     err: *mut c_char,
     size: usize,
 ) -> *mut c_void {
-    match caught(|| {
-        let (model, shader) = resources()?;
-        let engine = Engine::new(w.try_into()?, h.try_into()?, text(tier)?, &model, &shader)?;
-        Ok(Pair {
-            engine,
-            w: w as usize,
-            h: h as usize,
-            left: Image::allocate(w as usize, h as usize)?,
-            right: Image::allocate(w as usize, h as usize)?,
-        })
-    }) {
+    match caught(|| Pair::open(w.try_into()?, h.try_into()?, text(tier)?)) {
         Ok(p) => Box::into_raw(Box::new(p)).cast(),
         Err(e) => {
             error(err, size, &e.to_string());
@@ -123,7 +112,7 @@ pub unsafe extern "C" fn rm_pair_close_v1(p: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn rm_pair_reset_v2(p: *mut c_void) {
     if !p.is_null() {
-        (&mut *p.cast::<Pair>()).engine.reset();
+        (&mut *p.cast::<Pair>()).reset();
     }
 }
 
@@ -153,38 +142,26 @@ pub unsafe extern "C" fn rm_pair_batch_v2(
             "null pair arrays"
         );
         let pair = &mut *p.cast::<Pair>();
-        let len = pair.w * pair.h * 3;
+        let len = pair.frame_len();
         let phases = if count == 0 {
             &[]
         } else {
             std::slice::from_raw_parts(phases, count)
         };
-        ensure!(
-            phases.iter().all(|&p| p.is_finite() && p > 0.0 && p < 1.0),
-            "invalid phases"
-        );
-        if reuse == 0 {
-            pair.engine.reset();
-            pair.left.fill_rgb16(std::slice::from_raw_parts(a, len))?;
-            pair.engine.push_pixels(&pair.left, &[])?;
-        }
-        pair.right.fill_rgb16(std::slice::from_raw_parts(b, len))?;
-        let generated = pair.engine.push_pixels(&pair.right, phases)?;
-        ensure!(generated.len() == count, "unexpected output count");
-        for (i, frame) in generated.iter().enumerate() {
+        let mut outs = Vec::with_capacity(count);
+        for i in 0..count {
             let dst = *outputs.add(i);
             ensure!(!dst.is_null(), "null output");
-            let dst = std::slice::from_raw_parts_mut(dst, len);
-            frame.rgb16_into(dst)?;
+            outs.push(std::slice::from_raw_parts_mut(dst, len));
         }
+        let b = std::slice::from_raw_parts(b, len);
+        let a = (reuse == 0).then(|| std::slice::from_raw_parts(a, len));
+        pair.batch(a, b, phases, &mut outs)?;
         Ok(())
     });
     match result {
         Ok(()) => 1,
         Err(e) => {
-            if !p.is_null() {
-                (&mut *p.cast::<Pair>()).engine.reset();
-            }
             error(err, size, &e.to_string());
             0
         }
@@ -210,12 +187,13 @@ pub unsafe extern "C" fn rm_pair_run_v1(
             "invalid pair arguments"
         );
         let pair = &mut *p.cast::<Pair>();
-        let len = pair.w * pair.h * 3;
-        pair.left.fill_rgb16(std::slice::from_raw_parts(a, len))?;
-        pair.right.fill_rgb16(std::slice::from_raw_parts(b, len))?;
-        pair.engine
-            .isolated_pair(&pair.left, &pair.right, phase)?
-            .rgb16_into(std::slice::from_raw_parts_mut(out, len))
+        let len = pair.frame_len();
+        pair.run(
+            std::slice::from_raw_parts(a, len),
+            std::slice::from_raw_parts(b, len),
+            phase,
+            std::slice::from_raw_parts_mut(out, len),
+        )
     });
     match result {
         Ok(()) => 1,

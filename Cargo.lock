@@ -243,6 +243,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metal-bridge"
 version = "0.1.0"
+source = "git+https://github.com/monomadic/metal-bridge?rev=ad2b1ab#ad2b1abcf0203ecd5bcf2f325f368afb93b51572"
 dependencies = [
  "objc2",
  "objc2-foundation",

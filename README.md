@@ -40,7 +40,7 @@ SHA-256, builds the Rust workspace and installs `~/.local/bin/rife-metal-rs`.
 shader bundles live under `~/.local/libexec/rife-metal-rs/`; keep that directory
 together when moving an installation. Installed files do not need either source
 checkout. The `libRifeNative.dylib` name and `RifeMetal_*.bundle` resource names
-remain compatible with existing Abner plugins; the dylib implementation is Rust.
+are kept from the earlier Swift runtime; the dylib implementation is Rust.
 
 For development:
 
@@ -131,8 +131,11 @@ bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured che
 
 ## In-memory host interface
 
-The Rust runtime library exports `rm_pair_open_v1`, `rm_pair_run_v1` and
-`rm_pair_close_v1` for the external Abner RIFE Metal plugin. Each context retains
+[`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner
+processor. It links the runtime crate and calls the runtime's safe `pair::Pair` API
+(`open`, `batch`, `run`, `reset`) directly. For other hosts, the runtime library
+also exports that interface over a C ABI as `rm_pair_open_v1`, `rm_pair_run_v1`,
+`rm_pair_batch_v2`, `rm_pair_reset_v2` and `rm_pair_close_v1`. Each context retains
 one model/graph cache and two input buffers. It accepts packed full-range RGB16
 SDR Rec.709, rounds to 8-bit BGRA for RIFE, and expands the generated BGRA result
 back to RGB16. This is an 8-bit inference path, not a 16-bit model.

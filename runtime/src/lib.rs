@@ -8,3 +8,4 @@ pub mod weights;
 pub mod video;
 
 pub mod abi;
+pub mod pair;
