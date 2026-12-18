@@ -3,21 +3,31 @@
 An in-process Abner processor (`rife.metal`) that links this repository's Rust
 runtime (`../../runtime`) directly: RIFE Metal 0.1.7 / model 4.26. It keeps one
 loaded model, graph cache, streaming frame features and two reusable input pixel
-buffers per session. No dynamic loading, FFI, subprocesses, PNGs, video encoding
+buffers per session. No subprocesses, PNGs, video encoding
 or intermediate files are involved in processing.
 
 ## Setup
 
-Install the model and shader resources, link the crate into Abner's local
-`plugins/` directory, and build Abner with its plugins:
+Build the standalone plugin and point a matching Abner host at it.
+Run the installer once if the model and shader resources are missing.
 
 ```sh
 cd ~/src/rife-metal-rs
 ./install.sh
-ln -s ../../rife-metal-rs/abner-plugins/rife-metal ~/src/abner/plugins/rife-metal
-cd ~/src/abner
-cargo build-with-plugins --release
+cd abner-plugins/rife-metal
+cargo build --release --locked
+export ABNER_PLUGIN_PATH="$PWD/target/release"
+~/src/abner/target/release/abner --list-processors
 ```
+
+The plugin workspace builds `target/release/librife_metal_plugin.dylib`.
+The small cdylib crate exports Abner's ABI fingerprint and entry point.
+The processor crate stays reusable for tests and Abner's own build helper.
+For a host checkout with a different SDK, compiler or ABI fingerprint,
+use its helper with the plugin linked into the source directory as before.
+Run `cargo build-with-plugins --release --dylib abner-rife-metal` from Abner
+with `ABNER_PLUGIN_PATH` unset. This builds a matching library beside the
+launcher and excludes RIFE from its linked processors. Use only one copy.
 
 Requires Apple silicon and macOS 14+. At session creation the runtime looks for
 `RifeMetal_RifeMetal.bundle` (the `.rmw` weights) and
@@ -32,7 +42,7 @@ resource produces an actionable error.
 Choose **RIFE Metal** in Abner's processor strip, or launch:
 
 ```sh
-target/release/abner-with-plugins input.mp4 --processor rife.metal
+~/src/abner/target/release/abner input.mp4 --processor rife.metal
 ```
 
 ## Controls
@@ -71,10 +81,10 @@ stream, `Complete · N of M frames interpolated`.
 ## Validation
 
 ```sh
-cd abner-plugins/rife-metal
+cd ~/src/rife-metal-rs/abner-plugins/rife-metal
 cargo test --release -- --test-threads=1
 cargo clippy --all-targets -- -D warnings
-~/src/abner/target/release/abner-with-plugins --check-processor rife.metal '{}'
+ABNER_PLUGIN_PATH="$PWD/target/release" ~/src/abner/target/release/abner --check-processor rife.metal '{}'
 ```
 
 The hardware tests cover moving-bar reconstruction, midpoint synthesis, exact

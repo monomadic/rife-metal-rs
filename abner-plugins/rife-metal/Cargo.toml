@@ -6,13 +6,17 @@ publish = false
 description = "RIFE 4.26 frame interpolation as an Abner processor, on this repository's Rust Metal runtime"
 
 [dependencies]
-abner-processor-api = { git = "https://github.com/monomadic/abner", rev = "2b0b50e6c4bffc85669063952d318e3359f6cdb1" }
+abner-processor-api = { git = "https://github.com/monomadic/abner", rev = "94fd69160e977d4ea6f42bb4065534a4193c339e" }
 anyhow = "1"
 rife = { package = "rife-runtime", path = "../../runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-abner-processing = { git = "https://github.com/monomadic/abner", rev = "2b0b50e6c4bffc85669063952d318e3359f6cdb1" }
+abner-processing = { git = "https://github.com/monomadic/abner", rev = "94fd69160e977d4ea6f42bb4065534a4193c339e" }
+abner-dylib-plugins = { git = "https://github.com/monomadic/abner", rev = "94fd69160e977d4ea6f42bb4065534a4193c339e" }
 
 [workspace]
+members = ["dylib"]
+default-members = [".", "dylib"]
+resolver = "3"
