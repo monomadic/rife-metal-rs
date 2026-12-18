@@ -7,7 +7,11 @@ from pathlib import Path
 from statistics import mean, median
 
 BACKENDS = ("graph", "pruned")
-if "--warp" in sys.argv:
+downsample = "--downsample" in sys.argv
+if downsample:
+    BACKENDS = ("graph", "down84", "down842", "combined32-both",
+                "combined32-down84", "combined32-down842")
+elif "--warp" in sys.argv:
     BACKENDS = ("graph", "warp-side", "warp-both", "combined32", "combined32-side", "combined32-both")
 elif "--gather" in sys.argv:
     BACKENDS = ("graph", "gather28", "gather32", "combined-prep", "combined28", "combined32")
@@ -82,7 +86,7 @@ def compare(root, mode, width, tier, phases, n):
             return
         assert all(len(v) == 1 + 15 * (n + 3) for v in commands)
         report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
-        if "--warp" in sys.argv:
+        if downsample or "--warp" in sys.argv:
             warps = [[sum(v[i+j] for j in (2, 5, 8, 11))
                       for i in range(len(v)-15*n, len(v), 15)] for v in commands]
             report(f"{case}-warps", n, warps)
@@ -134,10 +138,14 @@ if __name__ == "__main__":
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
     os.environ.pop("RIFE_PROFILE_PREPACKED", None)
-    if "--gather" in sys.argv or "--warp" in sys.argv:
-        if "--combined-only" in sys.argv and "--warp" in sys.argv:
+    if downsample or "--gather" in sys.argv or "--warp" in sys.argv:
+        if "--combined-only" in sys.argv and (downsample or "--warp" in sys.argv):
             BACKENDS = BACKENDS[3:]
-            compare(root, "plugin", 1920, "hq", 1, 96)
+            if downsample and "--fast" in sys.argv:
+                for width in (1920, 3840):
+                    compare(root, "plugin", width, "fast", 1, 96)
+            else:
+                compare(root, "plugin", 1920, "hq", 1, 96)
             sys.exit(0)
         if "--controls" in sys.argv and "--gather" in sys.argv:
             gather_controls(root)

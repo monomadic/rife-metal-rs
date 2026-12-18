@@ -452,8 +452,22 @@ fn fused_border_samples() -> Result<()> {
     let (model, shader) = abi::resources()?;
     let (w, h) = (128, 64);
     let n = w * h;
-    let run = |backend| -> Result<Vec<u16>> {
-        let mut engine = Engine::new_with_backend(w, h, "hq", &model, &shader, backend)?;
+    // Reuse a single fixture across scales. Execute the model once so the
+    // test doesn't exit with unused graphs still compiling in the background.
+    let mut engine = Engine::new_with_backend(w, h, "hq", &model, &shader, Backend::Graph)?;
+    let blank = vec![0; n * 4];
+    engine.push_bgra(&blank, &[])?;
+    engine.push_bgra(&blank, &[0.5])?;
+    engine.gpu.prepare_downsample()?;
+    let mut run = |backend, scale: usize| -> Result<Vec<u16>> {
+        if matches!(backend, Backend::WarpSide | Backend::WarpBoth) {
+            engine.gpu.prepare_warp(backend == Backend::WarpBoth)?;
+            engine.pool.warp = if backend == Backend::WarpBoth {
+                Warp::Both
+            } else {
+                Warp::PerSide
+            };
+        }
         let g = &engine.gpu;
         let p = &mut engine.pool;
         let cb = g.command()?;
@@ -491,19 +505,51 @@ fn fused_border_samples() -> Result<()> {
                 g.dispatch(&cb, name, w, h, &[src], &[dst], &[])?;
             }
         }
-        p.encode_warp(g, &cb, &flow, w, h)?;
+        let direct = backend == Backend::Down842;
+        if direct {
+            p.encode_downsample(g, &cb, &flow, scale)?;
+        } else {
+            p.encode_warp(g, &cb, &flow, w, h)?;
+        }
         cb.finish()?;
         let mut out = Vec::new();
-        for buf in p.warped.iter().chain(&p.wf) {
+        for (buf, c) in p.warped.iter().chain(&p.wf).zip([3, 3, 4, 4]) {
+            let len = n * c / (scale * scale);
+            let resized;
+            let result = if !direct && scale > 1 {
+                let builder = Builder::new();
+                let x = builder.input(&[1, h, w, c]);
+                let y = builder.resize(&x, 1.0 / scale as f64);
+                let graph = builder.compile(vec![x], vec![y])?;
+                resized = g.buffer(len * 2, true)?;
+                let cb = g.command()?;
+                graph.encode(
+                    &cb,
+                    &[data(buf, &[1, h, w, c])],
+                    &[data(&resized, &[1, h / scale, w / scale, c])],
+                );
+                cb.finish()?;
+                &resized
+            } else {
+                buf
+            };
             out.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u16>(), buf.length() / 2)
+                std::slice::from_raw_parts(result.contents().as_ptr().cast::<u16>(), len)
             });
         }
         Ok(out)
     };
-    let expected = run(Backend::Graph)?;
+    for scale in [8, 4, 2] {
+        let reference = run(Backend::Graph, scale)?;
+        let actual = run(Backend::Down842, scale)?;
+        ensure!(
+            actual == reference,
+            "warp + resize mismatch at scale {scale}"
+        );
+    }
+    let expected = run(Backend::Graph, 1)?;
     for backend in [Backend::WarpSide, Backend::WarpBoth] {
-        let actual = run(backend)?;
+        let actual = run(backend, 1)?;
         ensure!(actual == expected, "{backend:?} border sample mismatch");
     }
     Ok(())
@@ -527,6 +573,10 @@ fn fused_video_midpoints() -> Result<()> {
         Backend::Combined32,
         Backend::Combined32Side,
         Backend::Combined32Both,
+        Backend::Down84,
+        Backend::Down842,
+        Backend::Combined84,
+        Backend::Combined842,
     ]
     .into_iter()
     .map(|backend| Engine::new_with_backend(w, h, "hq", &model, &shader, backend))
@@ -552,4 +602,28 @@ fn fused_video_midpoints() -> Result<()> {
     ensure!(frames >= 3, "need at least three frames");
     println!("{} exact midpoints per backend", (frames - 1) / 2);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn downsample_down84() -> Result<()> {
+    cached_parity(Backend::Down84, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn downsample_down842() -> Result<()> {
+    cached_parity(Backend::Down842, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn downsample_combined84() -> Result<()> {
+    cached_parity(Backend::Combined84, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn downsample_combined842() -> Result<()> {
+    cached_parity(Backend::Combined842, false)
 }

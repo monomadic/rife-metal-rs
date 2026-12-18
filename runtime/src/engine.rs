@@ -54,14 +54,29 @@ pub enum Backend {
     WarpSide,
     Combined32Both,
     Combined32Side,
+    Down84,
+    Down842,
+    Combined84,
+    Combined842,
 }
 impl Backend {
+    // The loader validates the exact 16, 8, 4, 2, 1 scale schedule.
+    pub(crate) fn warp_scale(self, stage: usize) -> usize {
+        match self {
+            Self::Down84 | Self::Combined84 if matches!(stage, 1 | 2) => 16 >> stage,
+            Self::Down842 | Self::Combined842 if matches!(stage, 1..=3) => 16 >> stage,
+            _ => 1,
+        }
+    }
     pub(crate) fn gather(self) -> Option<usize> {
         match self {
             Self::Gather28 | Self::Combined28 => Some(28),
-            Self::Gather32 | Self::Combined32 | Self::Combined32Both | Self::Combined32Side => {
-                Some(32)
-            }
+            Self::Gather32
+            | Self::Combined32
+            | Self::Combined32Both
+            | Self::Combined32Side
+            | Self::Combined84
+            | Self::Combined842 => Some(32),
             _ => None,
         }
     }
@@ -73,6 +88,8 @@ impl Backend {
                 | Self::Combined32
                 | Self::Combined32Both
                 | Self::Combined32Side
+                | Self::Combined84
+                | Self::Combined842
         )
     }
     pub(crate) fn prunes(self) -> bool {
@@ -159,6 +176,10 @@ impl Engine {
             Ok("warp-side") => Backend::WarpSide,
             Ok("combined32-both") => Backend::Combined32Both,
             Ok("combined32-side") => Backend::Combined32Side,
+            Ok("down84") => Backend::Down84,
+            Ok("down842") => Backend::Down842,
+            Ok("combined32-down84") => Backend::Combined84,
+            Ok("combined32-down842") => Backend::Combined842,
             Ok("combined32") => Backend::Combined32,
             Ok("prep") => Backend::Prep,
             Ok("combined-prep") => Backend::CombinedPrep,
@@ -166,7 +187,7 @@ impl Engine {
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both or combined32-side")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84 or combined32-down842")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -207,12 +228,18 @@ impl Engine {
         let weights = Weights::load(model)?;
         let mut gpu = Gpu::new(shader)?;
         let fused = match backend {
-            Backend::WarpBoth | Backend::Combined32Both => Some(true),
+            Backend::WarpBoth
+            | Backend::Combined32Both
+            | Backend::Combined84
+            | Backend::Combined842 => Some(true),
             Backend::WarpSide | Backend::Combined32Side => Some(false),
             _ => None,
         };
         if let Some(both) = fused {
             gpu.prepare_warp(both)?;
+        }
+        if backend.warp_scale(1) > 1 {
+            gpu.prepare_downsample()?;
         }
         let packed = if let Some(c) = backend.gather() {
             gpu.prepare_gather(c)?;
@@ -717,14 +744,17 @@ impl Engine {
                     data(&p.t, &mask),
                 ]
             } else {
+                let s = self.backend.warp_scale(i);
+                let rgb_down = [1, h / s, w / s, 3];
+                let feat_down = [1, h / s, w / s, 4];
                 vec![
                     data(&a.internal, &rgb),
                     data(&b.internal, &rgb),
                     data(&p.t, &mask),
-                    data(&p.warped[0], &rgb),
-                    data(&p.warped[1], &rgb),
-                    data(&p.wf[0], &f4),
-                    data(&p.wf[1], &f4),
+                    data(&p.warped[0], &rgb_down),
+                    data(&p.warped[1], &rgb_down),
+                    data(&p.wf[0], &feat_down),
+                    data(&p.wf[1], &feat_down),
                     data(&p.mask[acc], &mask),
                     data(&p.feat[feat], &f8),
                     data(&p.flow[acc], &f4),
@@ -803,7 +833,12 @@ impl Engine {
             if i + 1 == self.stages.len() {
                 continue;
             }
-            p.encode_warp(g, &cb, &p.flow[acc], w, h)?;
+            let scale = self.backend.warp_scale(i + 1);
+            if scale > 1 {
+                p.encode_downsample(g, &cb, &p.flow[acc], scale)?;
+            } else {
+                p.encode_warp(g, &cb, &p.flow[acc], w, h)?;
+            }
             #[cfg(feature = "profile")]
             if crate::gpu::profiling::SPLIT.get() {
                 cb.finish()?;
@@ -876,6 +911,29 @@ impl Engine {
 }
 
 impl Pool {
+    fn encode_downsample(&self, g: &Gpu, cb: &Command, flow: &Buffer, scale: usize) -> Result<()> {
+        g.dispatch(
+            cb,
+            "warpDownsample",
+            self.src_int[0].width() / scale,
+            self.src_int[0].height() / scale,
+            &[
+                flow,
+                &self.warped[0],
+                &self.wf[0],
+                &self.warped[1],
+                &self.wf[1],
+            ],
+            &[
+                &self.src_int[0],
+                &self.feature[0],
+                &self.src_int[1],
+                &self.feature[1],
+            ],
+            &[(5, bytes(&(scale as u32)))],
+        )
+    }
+
     fn encode_warp(&self, g: &Gpu, cb: &Command, flow: &Buffer, w: usize, h: usize) -> Result<()> {
         match &self.warp {
             Warp::Both => g.dispatch(

@@ -844,3 +844,128 @@ python3 runtime/examples/compare-pruning.py /tmp/rife-task4-grid --warp
 python3 runtime/examples/compare-pruning.py /tmp/rife-task4-repeat --warp --confirm
 python3 runtime/examples/compare-pruning.py /tmp/rife-task4-combined --warp --combined-only
 ```
+
+## Task 5 — Warp and downsample
+
+At each even scale s the centre of a destination pixel lies halfway
+between source texels in both axes. For each axis the two source indices
+are `s * destination + s/2 - 1` and the next index. Each of the four
+neighbours uses its own accumulated flow at the original resolution.
+Both sides keep the pixel-centred, linear, edge-clamped hardware sampler.
+The kernel sums four half samples in float and rounds the mean to half.
+The graph consumes the smaller RGB and feature views directly and still
+resizes timestep, mask, recurrent features and flow. It reuses the existing
+scratch buffers because the last intermediate warp needs their full size.
+
+- `down84` fuses scales 8 and 4, sampling 6.25% and 25% of the original
+  grid respectively. `down842` adds scale 2, which samples the whole grid
+  but writes only a quarter as many pixels.
+- Standalone runs use Graph elsewhere, including the unmodified scale 1
+  warp. The changed stages necessarily resize the remaining inputs before
+  concatenation, so the standalone delta includes that local graph change.
+- `combined32-down84` and `combined32-down842` start from `combined32-both`
+  (Tasks 1–4 and 6a). Their incremental changes measure the effect on
+  the already optimised path. The default stays Graph.
+
+### Measurements
+
+M4 Pro, release builds, active desktop. Same paired method as Task 4,
+with a prime and three warmups excluded. Means in ms per call. The last
+number of each case is the phase count, so the three-phase time is for
+the whole batch. The plugin boundary excludes decode and encode. The
+split row sums four separately synchronised 1080p HQ warp sections and
+excludes graph time. 4K HQ ran in separate triplets to limit memory.
+Gains compare throughput against each triplet's baseline in 84 / 842 order.
+
+| Case | Pairs | Graph | 84 | 842 | combined32-both | +84 | +842 | Standalone gain | Incremental gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 24 | 78.906 | 61.816 | 54.623 | 37.510 | 36.670 | 36.339 | +27.65% / +44.46% | +2.29% / +3.22% |
+| plugin-1920-balanced-1 | 24 | 23.523 | 19.998 | 18.270 | 14.783 | 14.462 | 14.387 | +17.63% / +28.76% | +2.22% / +2.75% |
+| plugin-1920-fast-1 | 24 | 12.827 | 12.371 | 12.122 | 11.048 | 11.003 | 11.016 | +3.69% / +5.82% | +0.41% / +0.28% |
+| plugin-1920-hq-1 | 48 | 85.790 | 67.674 | 59.757 | 41.463 | 41.202 | 40.261 | +26.77% / +43.56% | +0.63% / +2.99% |
+| plugin-1920-hq-3 | 24 | 244.859 | 189.544 | 166.313 | 113.454 | 111.858 | 109.646 | +29.18% / +47.23% | +1.43% / +3.47% |
+| plugin-3840-balanced-1 | 24 | 97.562 | 78.355 | 70.482 | 52.822 | 51.258 | 51.003 | +24.51% / +38.42% | +3.05% / +3.57% |
+| plugin-3840-fast-1 | 24 | 45.581 | 37.774 | 43.371 | 39.482 | 38.300 | 35.326 | +20.67% / +5.10% | +3.09% / +11.77% |
+| plugin-3840-hq-1 | 24 | 465.261 | 399.482 | 372.450 | 218.578 | 218.603 | 211.509 | +16.47% / +24.92% | -0.01% / +3.34% |
+| split warp sum | 24 | 5.931 | 3.824 | 2.922 | 3.148 | 2.379 | 2.196 | +55.13% / +102.99% | +32.35% / +43.34% |
+
+For the 842 variants, median paired savings and nearest-rank P95 times
+in ms per generated frame follow.
+
+| Case | Base | Median saving | Wins | Base P95 | 842 P95 |
+|---|---|---:|---:|---:|---:|
+| plugin-1920-hq-1 | Graph | 26.143 | 48/48 | 92.664 | 64.116 |
+| plugin-1920-hq-1 | combined32-both | 1.282 | 37/48 | 45.146 | 43.326 |
+| plugin-3840-hq-1 | Graph | 97.201 | 23/24 | 543.702 | 482.520 |
+| plugin-3840-hq-1 | combined32-both | 6.214 | 17/24 | 265.918 | 251.407 |
+
+The standalone speedup overlaps with Task 2. At 1080p HQ the sum of
+split stage 1–3 graph means fell from 38.38 to 16.93 ms standalone, but
+only from 17.40 to 17.00 ms on the combined path. The four warp commands
+fell from 3.15 to 2.20 ms on the combined path. These diagnostics have
+extra synchronization and should not be added to predict plugin latency.
+
+Longer paired plugin runs used only combined32-both (base) and its two
+Task 5 variants. Each row covers 96 one-phase calls.
+
+| Case | Variant | Mean ms | P95 ms | Median paired saving ms | Wins | Throughput gain |
+|---|---|---:|---:|---:|---:|---:|
+| plugin-1920-hq-1 | base | 52.659 | 72.746 | — | — | — |
+| plugin-1920-hq-1 | 84 | 51.712 | 67.361 | 0.897 | 67/96 | +1.83% |
+| plugin-1920-hq-1 | 842 | 51.136 | 69.478 | 1.594 | 75/96 | +2.98% |
+| plugin-1920-fast-1 | base | 8.932 | 9.672 | — | — | — |
+| plugin-1920-fast-1 | 84 | 8.877 | 9.288 | 0.038 | 53/96 | +0.62% |
+| plugin-1920-fast-1 | 842 | 8.852 | 9.420 | 0.023 | 50/96 | +0.90% |
+| plugin-3840-fast-1 | base | 22.932 | 24.255 | — | — | — |
+| plugin-3840-fast-1 | 84 | 22.727 | 23.863 | 0.134 | 53/96 | +0.90% |
+| plugin-3840-fast-1 | 842 | 22.624 | 24.135 | 0.282 | 61/96 | +1.36% |
+
+Prefer combined32-down842 for HQ on this machine. Its 1080p HQ
+throughput gain reproduced at 2.98% despite the slower second run.
+At 4K HQ it won 17/24 pairs. For Fast the initial 4K mean gain of 11.77%
+was unstable (10/24 wins, negative median saving). The longer runs
+showed 0.023 ms median saving at 1080p and 0.282 ms at 4K. There is
+little evidence of a useful benefit at 1080p Fast.
+
+### Accuracy
+
+The acceptance criterion was bitwise agreement. On this device each of
+the four paths matched Graph on 623,554,560 raw final flow and mask half
+values and 1,121,555,376 output bytes across the Task 4 grid (four sizes,
+three tiers, three successive cached pairs, three phases). Direct checks
+of both sides' RGB and signed feature buffers against the upstream warp
+followed by MPSGraph resize matched all 37,632 half values across scales
+8, 4 and 2, including fractional displacements and clamped borders.
+
+An early test process crashed on exit in the MPSGraph compiler after
+the assertions passed. The fixture now reuses one engine and executes
+its graphs before the direct checks. Five consecutive processes exited
+cleanly. This addresses the observed test failure without establishing
+the underlying cause inside MPSGraph.
+
+Each path passed all 108 full-size Swift RGB16 comparisons, the legacy
+history check and 19 plugin tests. All 60 predicted midpoints per variant
+also matched Graph byte for byte on the same real clip as Task 4 (121
+frames at 30 fps scaled from 720×720 and padded to 1920×1080). This
+checks temporal preservation on that clip. Native 1080p handheld and
+the broader multi-clip quality suite remain unverified.
+
+### Reproduce Task 5
+
+Build the Task 0 release examples and set `RIFE_SWIFT_REFERENCE` as for
+Task 6a. Use fresh benchmark directories. The video test accepts raw
+1920×1080 BGRA on stdin.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib downsample_ -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p rife-runtime --lib fused_border_samples -- --ignored --nocapture
+ffmpeg -loglevel error -i "$CLIP" -frames:v 121 -vf 'scale=1080:1080,pad=1920:1080:420:0' -pix_fmt bgra -f rawvideo - | cargo test --release --locked -p rife-runtime --lib fused_video_midpoints -- --ignored --nocapture
+for backend in down84 down842 combined32-down84 combined32-down842; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task5-grid --downsample
+python3 runtime/examples/compare-pruning.py /tmp/rife-task5-combined --downsample --combined-only
+python3 runtime/examples/compare-pruning.py /tmp/rife-task5-fast --downsample --combined-only --fast
+```

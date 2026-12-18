@@ -353,7 +353,15 @@ pub(crate) fn build_stage(
         let x = g.input(&[1, ih, iw, c]);
         (vec![x.clone()], x)
     } else {
-        stage_input(&g, iw, ih, i, scale, backend.resizes_first())
+        stage_input(
+            &g,
+            iw,
+            ih,
+            i,
+            scale,
+            backend.resizes_first(),
+            backend.warp_scale(i),
+        )
     };
     let outputs = g.block_from_input(w, x, i, scale)?;
     g.compile(inputs, outputs)
@@ -366,6 +374,7 @@ fn stage_input(
     i: usize,
     scale: usize,
     resize_first: bool,
+    warp_scale: usize,
 ) -> (Vec<T>, T) {
     // Spatial interpolation is channel-independent. Flow is always resized
     // separately because its displacement also changes with the scale.
@@ -393,24 +402,38 @@ fn stage_input(
         let x = join(&[a.clone(), b.clone(), f0.clone(), f1.clone(), t.clone()]);
         (vec![a, b, f0, f1, t], x, None)
     } else {
+        let warped = |c| g.input(&[1, ih / warp_scale, iw / warp_scale, c]);
         let (w0, w1, f0, f1, m, f, flow) = (
-            image(),
-            image(),
-            feature(),
-            feature(),
+            warped(3),
+            warped(3),
+            warped(4),
+            warped(4),
             mask(),
             g.input(&[1, ih, iw, 8]),
             feature(),
         );
-        let x = join(&[
-            w0.clone(),
-            w1.clone(),
-            f0.clone(),
-            f1.clone(),
-            t.clone(),
-            m.clone(),
-            f.clone(),
-        ]);
+        let x = if warp_scale > 1 {
+            let factor = 1.0 / scale as f64;
+            g.cat(&[
+                w0.clone(),
+                w1.clone(),
+                f0.clone(),
+                f1.clone(),
+                g.resize(&t, factor),
+                g.resize(&m, factor),
+                g.resize(&f, factor),
+            ])
+        } else {
+            join(&[
+                w0.clone(),
+                w1.clone(),
+                f0.clone(),
+                f1.clone(),
+                t.clone(),
+                m.clone(),
+                f.clone(),
+            ])
+        };
         (
             vec![a, b, t, w0, w1, f0, f1, m, f, flow.clone()],
             x,
@@ -422,7 +445,7 @@ fn stage_input(
 #[cfg(test)]
 pub(crate) fn gather_reference(iw: usize, ih: usize) -> Result<Compiled> {
     let g = Builder::new();
-    let (inputs, x) = stage_input(&g, iw, ih, 4, 1, false);
+    let (inputs, x) = stage_input(&g, iw, ih, 4, 1, false, 1);
     g.compile(inputs, vec![x])
 }
 // Separate diagnostic executable. Exposing the intermediate may change
@@ -437,7 +460,7 @@ pub(crate) fn resize_probe(
 ) -> Result<Compiled> {
     let g = Builder::new();
     let scale = w.header.scale_list[i];
-    let (inputs, x) = stage_input(&g, iw, ih, i, scale, resize_first);
+    let (inputs, x) = stage_input(&g, iw, ih, i, scale, resize_first, 1);
     let mut outputs = g.block_from_input(w, x.clone(), i, scale)?;
     outputs.push(x);
     g.compile(inputs, outputs)

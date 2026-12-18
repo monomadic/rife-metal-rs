@@ -57,6 +57,9 @@ impl Gpu {
         );
         self.compile_kernel("stage4Gather", &source)
     }
+    pub(crate) fn prepare_downsample(&mut self) -> Result<()> {
+        self.compile_kernel("warpDownsample", include_str!("kernels/downsample.metal"))
+    }
     pub(crate) fn prepare_warp(&mut self, both: bool) -> Result<()> {
         let source = format!(
             "#define BOTH {}\n{}",

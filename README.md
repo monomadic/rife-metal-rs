@@ -155,6 +155,11 @@ default `graph` path does not compile it or allocate the packing buffer.
 Use `combined32-side` or `combined32-both` to add the same change to
 `combined32`. All four keep the original full-resolution final warp.
 
+[Task 5 results](PROFILE.md#task-5--warp-and-downsample) cover
+`down84` (scales 8 and 4) and `down842` (also scale 2). To enable the
+same fused warp and resize on top of `combined32-both`, select
+`combined32-down84` or `combined32-down842`. Scale 1 stays unchanged.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner
