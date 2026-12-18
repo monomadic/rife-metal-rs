@@ -779,3 +779,28 @@ fn task7_combined_output() -> Result<()> {
 fn task7_combined_prep_fusion() -> Result<()> {
     cached_parity(Backend::CombinedPrepFusion, false)
 }
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task8_phases() -> Result<()> {
+    cached_parity(Backend::Phases, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task8_combined_phases() -> Result<()> {
+    cached_parity(Backend::CombinedPhases, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn phase_video_midpoints() -> Result<()> {
+    let tier = std::env::var("RIFE_VIDEO_TIER").unwrap_or_else(|_| "hq".into());
+    compare_midpoints(
+        &tier,
+        &[
+            Backend::Graph,
+            Backend::CombinedOutput,
+            Backend::Phases,
+            Backend::CombinedPhases,
+        ],
+    )
+}

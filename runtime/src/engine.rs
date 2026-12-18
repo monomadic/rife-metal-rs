@@ -73,11 +73,19 @@ pub enum Backend {
     CombinedFinalWarp,
     CombinedOutput,
     CombinedPrepFusion,
+    Phases,
+    CombinedPhases,
 }
 impl Backend {
+    // Small spatial grids in the first two blocks can select a different
+    // reduction in MPSGraph. The later three also account for most savings.
+    pub(crate) fn phase_stage(self, i: usize) -> bool {
+        matches!(self, Self::Phases | Self::CombinedPhases) && (2..=4).contains(&i)
+    }
     fn base(self) -> Self {
         match self {
-            Self::CombinedStageOutput
+            Self::CombinedPhases
+            | Self::CombinedStageOutput
             | Self::CombinedFinalWarp
             | Self::CombinedOutput
             | Self::CombinedPrepFusion => Self::CombinedEarlyPadded,
@@ -88,13 +96,21 @@ impl Backend {
     pub(crate) fn stage_output(self) -> bool {
         matches!(
             self,
-            Self::StageOutput | Self::CombinedStageOutput | Self::Output | Self::CombinedOutput
+            Self::StageOutput
+                | Self::CombinedStageOutput
+                | Self::Output
+                | Self::CombinedOutput
+                | Self::CombinedPhases
         )
     }
     fn final_warp(self) -> bool {
         matches!(
             self,
-            Self::FinalWarp | Self::CombinedFinalWarp | Self::Output | Self::CombinedOutput
+            Self::FinalWarp
+                | Self::CombinedFinalWarp
+                | Self::Output
+                | Self::CombinedOutput
+                | Self::CombinedPhases
         )
     }
     fn fused_prep(self) -> bool {
@@ -239,6 +255,8 @@ impl Engine {
             Ok("warp-side") => Backend::WarpSide,
             Ok("combined32-both") => Backend::Combined32Both,
             Ok("combined32-side") => Backend::Combined32Side,
+            Ok("phases") => Backend::Phases,
+            Ok("combined-phases") => Backend::CombinedPhases,
             Ok("stage-output") => Backend::StageOutput,
             Ok("final-warp") => Backend::FinalWarp,
             Ok("output") => Backend::Output,
@@ -262,7 +280,7 @@ impl Engine {
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84, combined32-down842, early, early-padded, combined-early, combined-early-padded, stage-output, final-warp, output, prep-fusion, combined-stage-output, combined-final-warp, combined-output, combined-prep-fusion")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84, combined32-down842, early, early-padded, combined-early, combined-early-padded, stage-output, final-warp, output, prep-fusion, combined-stage-output, combined-final-warp, combined-output, combined-prep-fusion, phases, combined-phases")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -940,11 +958,12 @@ impl Engine {
                 } else {
                     52
                 };
-                stage.encode(
-                    &cb,
-                    &inputs,
-                    &[data(src, &[1, h / scale / 2, w / scale / 2, depth])],
-                );
+                let shape = if self.backend.phase_stage(i) {
+                    [1, h / scale / 4, w / scale / 4, 4 * depth]
+                } else {
+                    [1, h / scale / 2, w / scale / 2, depth]
+                };
+                stage.encode(&cb, &inputs, &[data(src, &shape)]);
                 #[cfg(feature = "profile")]
                 if i > 0 && crate::gpu::profiling::SPLIT.get() {
                     cb.finish()?;
@@ -972,6 +991,7 @@ impl Engine {
                     &[
                         (8, bytes(&[w as u32, h as u32, scale as u32, depth as u32])),
                         (9, bytes(&self.rounding.unwrap())),
+                        (10, bytes(&u32::from(self.backend.phase_stage(i)))),
                     ],
                 )?;
                 acc = next;

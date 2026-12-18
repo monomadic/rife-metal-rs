@@ -91,10 +91,10 @@ def compare(root, mode, width, tier, phases, n):
         # Stage output fusion probes both flow and mask rounding at open,
         # including at HQ. Keep those two commands outside phase timings.
         for backend, v in zip(BACKENDS, commands):
-            probes = 2 if backend.endswith("output") else 0
+            probes = 2 if backend.endswith("output") or backend == "combined-phases" else 0
             assert len(v) == probes + 1 + 15 * (n + 3)
         report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
-        if "--output" in sys.argv:
+        if "--output" in sys.argv or "--phases" in sys.argv:
             for label, indices in (("stages", (1, 3, 4, 6, 7, 9, 10, 12, 13)), ("final", (14,))):
                 totals = [[sum(v[i+j] for j in indices)
                            for i in range(len(v)-15*n, len(v), 15)] for v in commands]
@@ -111,9 +111,7 @@ def compare(root, mode, width, tier, phases, n):
                          for log in logs])
 
 
-def gather_controls(root):
-    # A separate wait immediately after packing gives the following command
-    # an already prepared tensor. Do not subtract it from integrated timings.
+def sample_memory(root):
     for backend in BACKENDS:
         env = dict(os.environ, RIFE_METAL_BACKEND=backend)
         for width in ("1920", "3840"):
@@ -133,7 +131,7 @@ def report(case, n, values):
     for j in range(1, len(values)):
         paired(case, n, values[0], values[j], BACKENDS[0], BACKENDS[j])
     if len(values) == 4:
-        if "--matched" in sys.argv:
+        if "--matched" in sys.argv or "--phases" in sys.argv:
             paired(case, n, values[2], values[3], BACKENDS[2], BACKENDS[3])
         paired(case, n, values[1], values[3], BACKENDS[1], BACKENDS[3])
 
@@ -153,6 +151,31 @@ if __name__ == "__main__":
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
     os.environ.pop("RIFE_PROFILE_PREPACKED", None)
+    if "--phases" in sys.argv:
+        BACKENDS = ("graph", "phases", "combined-output", "combined-phases")
+        if "--fast" in sys.argv:
+            for width in (1920, 3840):
+                compare(root, "plugin", width, "fast", 1, 96)
+            sys.exit(0)
+        if "--memory" in sys.argv:
+            sample_memory(root)
+            sys.exit(0)
+        if "--matched" in sys.argv:
+            compare(root, "plugin", 1920, "hq", 1, 48)
+            sys.exit(0)
+        if "--confirm" in sys.argv:
+            BACKENDS = BACKENDS[2:]
+            compare(root, "plugin", 1920, "hq", 1, 96)
+            sys.exit(0)
+        compare(root, "plugin", 1920, "hq", 1, 48)
+        compare(root, "split", 1920, "hq", 1, 32)
+        compare(root, "bare", 1920, "hq", 1, 16)
+        compare(root, "plugin", 1920, "hq", 3, 16)
+        for width in (1920, 3840):
+            for tier in ("balanced", "fast"):
+                compare(root, "plugin", width, tier, 1, 32)
+        compare(root, "plugin", 3840, "hq", 1, 32)
+        sys.exit(0)
     if "--output" in sys.argv:
         if "--matched" in sys.argv:
             BACKENDS = ("graph", "output", "combined-early-padded", "combined-output")
@@ -184,7 +207,7 @@ if __name__ == "__main__":
                 compare(root, "plugin", 1920, "hq", 1, 96)
             sys.exit(0)
         if "--controls" in sys.argv and "--gather" in sys.argv:
-            gather_controls(root)
+            sample_memory(root)
             BACKENDS = ("gather28", "gather32", "combined28", "combined32")
             os.environ["RIFE_PROFILE_PREPACKED"] = "1"
             compare(root, "split", 1920, "hq", 1, 32)

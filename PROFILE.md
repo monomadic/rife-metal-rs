@@ -1229,3 +1229,158 @@ python3 runtime/examples/compare-pruning.py /tmp/rife-task7-results --output
 python3 runtime/examples/compare-pruning.py /tmp/rife-task7-repeat --output --confirm
 python3 runtime/examples/compare-pruning.py /tmp/rife-task7-matched --output --matched
 ```
+
+## Task 8 — Phase convolutions
+
+Two opt-in paths keep the existing model and replace only the stride-2
+transposed convolutions in stages 2, 3 and 4. `phases` starts from Graph
+and interleaves the results before the regular pixel shuffle.
+`combined-phases` starts from Task 7 (`combined-output`), retains 20
+output channels for stage 4 and reads the phase-major tensor directly
+in the stage output kernel. All other backends keep their original
+convolutions. Graph remains the default.
+
+For each axis, the reference sends input x and tap k to 2x + k − 1.
+At output 2q + p the input q + d therefore uses tap 1 + p − 2d.
+Even pixels use offsets −1 and 0, odd pixels use 0 and 1. Four ordinary
+2×2 convolutions use explicit asymmetric zero padding and reordered HWIO
+weights. The graphs concatenate the four phases and add the corresponding
+bias once per output. Rearrangement happens at graph construction.
+The combined path uses the existing Task 7 buffer with a quarter as many
+spatial positions and four times the channel count.
+
+### Accuracy decisions
+
+A single 3×3 convolution with four groups of output channels and zero
+weights outside each phase's footprint passed the isolated corner and
+interior impulse checks but changed dense reductions. In the 8×12 probe
+it differed from the reference on 5,166 of 19,968 stage 0 half values.
+At 1080p HQ the all-stage version changed 3,499,729 BGRA bytes across
+nine predictions. This candidate was removed.
+
+Four 2×2 convolutions across all stages matched 1080p and 4K in the
+cached grid, but failed on small inputs. Isolated dense probes reproduced
+differences on grids including 2×3, 2×4 and 3×4. The exact reason inside
+MPSGraph is unknown. With the model's 64-pixel alignment, the smallest
+stage 2 input to the transpose is 4×4. Stages 0 and 1 can be smaller,
+and the exploratory split profile found little benefit there. Both
+retained backends leave those stages unchanged. The exploratory timing
+logs cover rejected candidates and are excluded from the tables.
+
+### Measurements
+
+M4 Pro, release builds, active desktop. Use matching calls on warmed
+engines in balanced order. The main grid and rerun interleave Graph,
+phases, combined-output and combined-phases. The 96-pair HQ repeat
+compares only the last two. Exclude startup, the prime and three warmups,
+decode and encode. Means in ms per call include all layout conversions.
+The last number of each case is the phase count, so the three-phase
+row covers three frames per call. Gains compare throughput within each
+pair. Compare backends within runs because load varied across runs.
+
+| Case | Pairs | Graph | phases | Standalone gain | Task 7 | combined-phases | Incremental gain |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 16 | 127.870 | 119.539 | +6.97% | 42.683 | 38.923 | +9.66% |
+| plugin-1920-balanced-1 | 32 | 34.375 | 36.533 | -5.91% | 18.778 | 17.622 | +6.56% |
+| plugin-1920-fast-1 | 32 | 15.907 | 18.602 | -14.49% | 11.484 | 12.801 | -10.29% |
+| plugin-1920-hq-1 | 48 | 112.038 | 106.441 | +5.26% | 41.404 | 37.460 | +10.53% |
+| plugin-1920-hq-3 | 16 | 332.180 | 314.385 | +5.66% | 106.815 | 100.052 | +6.76% |
+| plugin-3840-balanced-1 | 32 | 128.888 | 125.791 | +2.46% | 54.657 | 50.565 | +8.09% |
+| plugin-3840-fast-1 | 32 | 47.711 | 45.830 | +4.11% | 28.023 | 26.090 | +7.41% |
+| plugin-3840-hq-1 | 32 | 426.884 | 406.869 | +4.92% | 148.973 | 132.604 | +12.34% |
+| plugin-1920-hq-1 repeat | 96 | — | — | — | 40.385 | 36.231 | +11.47% |
+| plugin-1920-hq-1 rerun | 48 | 79.773 | 74.440 | +7.16% | 29.820 | 25.360 | +17.59% |
+| plugin-1920-fast-1 repeat | 96 | 10.514 | 10.134 | +3.75% | 8.057 | 7.772 | +3.67% |
+| plugin-3840-fast-1 repeat | 96 | 32.045 | 30.596 | +4.73% | 19.576 | 18.348 | +6.69% |
+
+The HQ split diagnostic includes all five stages and accumulation.
+On the combined path at 1080p it fell from 30.496 to 25.884 ms across
+32 matched pairs. The stage 4 graph comparison alone fell from 10.052 to
+7.893 ms, including the gather but excluding the subsequent Task 7
+output dispatch. Extra waits make these figures diagnostic only. The
+ordinary convolutions already give an end-to-end HQ gain without a new
+custom tiled transpose. No hand-written convolution was added.
+
+Median paired savings and nearest-rank P95 in ms for single-phase HQ
+and Fast plugin calls. Positive savings mean the new path was faster.
+
+| Case | Base | Median saving | Wins | Base P95 | Task 8 P95 |
+|---|---|---:|---:|---:|---:|
+| plugin-1920-fast-1 | Graph | -2.012 | 9/32 | 25.795 | 25.272 |
+| plugin-1920-fast-1 | Task 7 | -0.106 | 15/32 | 16.205 | 17.609 |
+| plugin-1920-hq-1 | Graph | 5.500 | 29/48 | 123.731 | 118.826 |
+| plugin-1920-hq-1 | Task 7 | 4.102 | 34/48 | 47.986 | 44.409 |
+| plugin-3840-fast-1 | Graph | 3.034 | 18/32 | 58.488 | 56.249 |
+| plugin-3840-fast-1 | Task 7 | 1.796 | 17/32 | 33.503 | 33.421 |
+| plugin-3840-hq-1 | Graph | 23.320 | 27/32 | 450.216 | 434.772 |
+| plugin-3840-hq-1 | Task 7 | 11.606 | 24/32 | 169.422 | 155.943 |
+| plugin-1920-hq-1 repeat | Task 7 | 4.123 | 65/96 | 46.053 | 43.070 |
+| plugin-1920-hq-1 rerun | Graph | 5.307 | 48/48 | 81.161 | 75.335 |
+| plugin-1920-hq-1 rerun | Task 7 | 4.349 | 48/48 | 30.525 | 25.892 |
+| plugin-1920-fast-1 repeat | Graph | 0.336 | 84/96 | 11.021 | 10.771 |
+| plugin-1920-fast-1 repeat | Task 7 | 0.275 | 80/96 | 9.127 | 8.351 |
+| plugin-3840-fast-1 repeat | Graph | 1.565 | 91/96 | 33.357 | 31.857 |
+| plugin-3840-fast-1 repeat | Task 7 | 1.231 | 92/96 | 20.524 | 19.257 |
+
+The lower-latency 1080p HQ rerun averaged 25.360 ms with combined-phases
+versus 29.820 ms with Task 7. The slowest of 48 calls took 26.414 ms.
+Under heavier load the first run and the 96-pair repeat both averaged
+over 33.3 ms. The median paired saving was 4.102–4.349 ms across the
+three comparisons. This is a plugin benchmark, not a sustained export
+or playback test. Prefer combined-phases for further HQ comparisons.
+The initial 1080p Fast slowdown did not repeat. The 96-pair rerun saved
+0.275 ms at the median with 80 wins.
+
+### Temporary storage
+
+Sampled bare runtime Metal allocation peaks in MiB at HQ, measured
+separately with the Task 0 sampler. These include graph workspaces and
+can miss short-lived allocations.
+
+| Backend | 1080p | 4K |
+|---|---:|---:|
+| graph | 832.25 | 3190.83 |
+| phases | 832.41 | 3191.03 |
+| combined-output | 599.80 | 2357.75 |
+| combined-phases | 599.88 | 2357.83 |
+
+### Accuracy
+
+For both retained paths all 623,554,560 raw stage 4 flow and mask half
+values and 1,121,555,376 BGRA bytes per backend matched Graph bit for bit.
+The grid covered 128×64, padded 130×66, 1080p and 4K across three tiers,
+three consecutive cached pairs and phases 0.2, 0.5 and 0.8. The direct
+convolution test compared 52-channel stages 2–4 and 20-channel stage 4
+with the original transpose on 4×4, 8×12 and 17×30 grids. It checked
+bias-only, four corner impulses, an interior impulse and dense inputs.
+
+Both paths passed 108 RGB16 comparisons each against Swift, legacy stream
+history and all 19 plugin tests each. On the Task 4 clip, 60 predictions
+per tier per backend matched Graph byte for byte. This checks preservation
+on a 720×720 clip scaled and padded to 1920×1080. The native 1080p
+handheld and broader multi-clip quality suite remain unverified.
+Exactness on these fixtures and this device is not a guarantee for all
+graph shapes, OS versions or GPUs.
+
+### Reproduce Task 8
+
+Build the two release examples as in Task 0. Set `RIFE_SWIFT_REFERENCE`
+as in Task 6a. Use fresh output directories and keep timing runs separate
+from correctness checks. The example uses the square clip from Task 4.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib task8_ -- --ignored --nocapture --test-threads=1
+for backend in phases combined-phases; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+for tier in hq balanced fast; do
+  ffmpeg -loglevel error -i "$CLIP" -frames:v 121 -vf 'scale=1080:1080,pad=1920:1080:420:0' -pix_fmt bgra -f rawvideo - | RIFE_VIDEO_TIER=$tier cargo test --release --locked -p rife-runtime --lib phase_video_midpoints -- --ignored --nocapture
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task8-grid --phases
+python3 runtime/examples/compare-pruning.py /tmp/rife-task8-repeat --phases --confirm
+python3 runtime/examples/compare-pruning.py /tmp/rife-task8-matched --phases --matched
+python3 runtime/examples/compare-pruning.py /tmp/rife-task8-fast --phases --fast
+python3 runtime/examples/compare-pruning.py /tmp/rife-task8-memory --phases --memory
+```

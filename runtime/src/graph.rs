@@ -10,6 +10,7 @@ pub struct Builder {
     prune_final: bool,
     pad_input: bool,
     stage_output: bool,
+    phases: bool,
     pub g: Retained<MPSGraph>,
 }
 impl Default for Builder {
@@ -24,6 +25,7 @@ impl Builder {
             prune_final: false,
             pad_input: false,
             stage_output: false,
+            phases: false,
         }
     }
     pub fn input(&self, shape: &[usize]) -> T {
@@ -178,6 +180,64 @@ impl Builder {
     }
 }
 impl Builder {
+    // A transpose tap contributes at output = 2*input + tap - 1.
+    // For output 2*q + phase, gather from input q + offset using
+    // tap = 1 + phase - 2*offset on each axis. Store phase-major channels.
+    fn phase_conv(&self, x: &MPSGraphTensor, w: &Weights, i: usize) -> Result<T> {
+        let prefix = format!("block{i}.lastconv.0");
+        let (shape, src) = w.tensor(&format!("{prefix}.weight"))?;
+        let channels = Self::shape(x)[3];
+        let depth = if self.prune_final { 20 } else { 52 };
+        anyhow::ensure!(shape == [4, 4, 52, channels], "unexpected transpose shape");
+        let bias = self.constant(w, &format!("{prefix}.bias"))?;
+        let mut phases = Vec::with_capacity(4);
+        for phase in 0..4 {
+            let top = 1 - phase / 2;
+            let left = 1 - phase % 2;
+            let mut bytes = vec![0; 4 * channels * depth * 2];
+            for ky in 0..2 {
+                for kx in 0..2 {
+                    // Reverse spatial taps and convert HWOI to HWIO.
+                    let y = 3 - phase / 2 - 2 * ky;
+                    let z = 3 - phase % 2 - 2 * kx;
+                    for co in 0..depth {
+                        for ci in 0..channels {
+                            let from = (((y * 4 + z) * 52 + co) * channels + ci) * 2;
+                            let to = (((ky * 2 + kx) * channels + ci) * depth + co) * 2;
+                            bytes[to..to + 2].copy_from_slice(&src[from..from + 2]);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let weights = self.g.constantWithData_shape_dataType(
+                    &NSData::with_bytes(&bytes),
+                    &shape_array(&[2, 2, channels, depth]),
+                    MPSDataType::Float16,
+                );
+                let d=MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(1,1,1,1,1,left,1-left,top,1-top,MPSGraphPaddingStyle::Explicit,MPSGraphTensorNamedDataLayout::NHWC,MPSGraphTensorNamedDataLayout::HWIO).context("phase convolution descriptor")?;
+                phases.push(
+                    self.g
+                        .convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                            x, &weights, &d, None,
+                        ),
+                );
+            }
+        }
+        let bias = self.reshape(&bias, &[1, 1, 1, depth]);
+        let bias = self.cat(&[bias.clone(), bias.clone(), bias.clone(), bias]);
+        Ok(self.add(&self.cat(&phases), &bias))
+    }
+    fn interleave(&self, x: &MPSGraphTensor) -> T {
+        let s = Self::shape(x);
+        let (h, w, depth) = (s[1], s[2], s[3] / 4);
+        let x = self.reshape(x, &[1, h, w, 2, 2, depth]);
+        let x = unsafe {
+            self.g
+                .transposeTensor_permutation_name(&x, &shape_array(&[0, 1, 3, 2, 4, 5]), None)
+        };
+        self.reshape(&x, &[1, h * 2, w * 2, depth])
+    }
     pub fn shuffle(&self, x: &MPSGraphTensor) -> T {
         let s = Self::shape(x);
         let (b, h, w, c) = (s[0], s[1], s[2], s[3] / 4);
@@ -251,7 +311,15 @@ impl Builder {
             let beta = self.constant(w, &format!("{p}.convblock.{j}.beta"))?;
             x = self.leaky(&self.add(&self.mul(&y, &beta), &x));
         }
-        let last = self.conv(&x, w, &format!("{p}.lastconv.0"), 2, true)?;
+        let last = if self.phases {
+            let phases = self.phase_conv(&x, w, i)?;
+            if self.stage_output {
+                return Ok(vec![phases]);
+            }
+            self.interleave(&phases)
+        } else {
+            self.conv(&x, w, &format!("{p}.lastconv.0"), 2, true)?
+        };
         if self.stage_output {
             return Ok(vec![last]);
         }
@@ -358,6 +426,7 @@ pub(crate) fn build_stage(
 ) -> Result<Compiled> {
     let mut g = Builder::new();
     g.stage_output = backend.stage_output();
+    g.phases = backend.phase_stage(i);
     g.prune_final = backend.prunes() && i == 4;
     let depth = if i == 4 {
         backend.gather()
@@ -506,4 +575,79 @@ pub fn addition(iw: usize, ih: usize, c: usize) -> Result<Compiled> {
     let b = g.input(&[1, ih, iw, c]);
     let out = g.add(&a, &b);
     g.compile(vec![a, b], vec![out])
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task8_phase_impulses() -> Result<()> {
+    use crate::{
+        abi,
+        gpu::{data, Gpu},
+    };
+    use objc2_metal::MTLBuffer;
+    let (model, shader) = abi::resources()?;
+    let weights = Weights::load(&model)?;
+    let gpu = Gpu::new(&shader)?;
+    for (stage, depth) in [(2, 52), (3, 52), (4, 52), (4, 20)] {
+        let channels = weights.header.ifblock_channels[stage];
+        for (h, w) in [(4, 4), (8, 12), (17, 30)] {
+            objc2::rc::autoreleasepool(|_| -> Result<()> {
+                let mut g = Builder::new();
+                g.prune_final = depth == 20;
+                let input_shape = [1, h, w, channels];
+                let output_shape = [1, h * 2, w * 2, depth];
+                let x = g.input(&input_shape);
+                let original =
+                    g.conv(&x, &weights, &format!("block{stage}.lastconv.0"), 2, true)?;
+                let phases = g.phase_conv(&x, &weights, stage)?;
+                let restored = g.interleave(&phases);
+                let exe = g.compile(vec![x], vec![original, restored])?;
+                let n = h * w * 4 * depth;
+                let src = gpu.buffer(h * w * channels * 2, true)?;
+                let dst = [gpu.buffer(n * 2, true)?, gpu.buffer(n * 2, true)?];
+                // Zero isolates bias. Hit each boundary and an interior point
+                // with different input channels, then exercise reduction order.
+                let impulses = [
+                    (0, 0, 0),
+                    (0, w - 1, 1),
+                    (h - 1, 0, channels - 2),
+                    (h - 1, w - 1, channels - 1),
+                    (h / 2, w / 2, channels / 2),
+                ];
+                for case in 0..impulses.len() + 2 {
+                    let input = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            src.contents().as_ptr().cast::<u16>(),
+                            h * w * channels,
+                        )
+                    };
+                    input.fill(0);
+                    if let Some(&(y, x, k)) = impulses.get(case) {
+                        input[(y * w + x) * channels + k] = 0x3c00;
+                    } else if case > impulses.len() {
+                        for (j, v) in input.iter_mut().enumerate() {
+                            *v = metal_bridge::f16::from_f32(((j * 97 % 283) as f32 - 141.) / 141.);
+                        }
+                    }
+                    let cb = gpu.command()?;
+                    exe.encode(
+                        &cb,
+                        &[data(&src, &input_shape)],
+                        &dst.each_ref().map(|buf| data(buf, &output_shape)),
+                    );
+                    cb.finish()?;
+                    let [a, b] = dst.each_ref().map(|buf| unsafe {
+                        std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u16>(), n)
+                    });
+                    anyhow::ensure!(
+                        a == b,
+                        "stage {stage} {w}x{h} depth {depth} case {case} phase mismatch"
+                    );
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }

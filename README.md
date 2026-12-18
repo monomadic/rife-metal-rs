@@ -173,6 +173,12 @@ apply it to `combined-early-padded`. For example,
 `RIFE_METAL_BACKEND=combined-output` enables both output changes on
 top of Tasks 1–6b. Input conversion remains a separate experiment.
 
+[Task 8 results](PROFILE.md#task-8--phase-convolutions) compare
+`phases` against Graph and `combined-phases` against `combined-output`.
+These experimental paths replace the transposed convolution in stages
+2–4 with four ordinary convolutions. Stages 0 and 1 keep the original
+operation because the rewrite changed output on small grids.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner
