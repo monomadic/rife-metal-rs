@@ -137,3 +137,70 @@ Raw evidence for this run is under
 measurements remain under `throughput/` and the `rife-copy-probe-*.json` files.
 Benchmark metadata pins the source, driver and both dylib SHA-256 values;
 video rows pin the generated input fixture SHA-256 values.
+
+## Sustained HQ export with combined-phases
+
+Tested release commit `112ba4e` on an M4 Pro with 48 GiB, macOS 26.5.
+The input was 235 frames of 720×720 live action stretched to 1920×1080
+and looped to exactly 2,700 frames at 30 fps. The 90-second HEVC fixture
+had SHA-256 `f44f9488b0498c1dc9119f106966156e3f5d58878d28309fe39beacacf782e0e`.
+Each CLI process ran separately with hardware decode verified and hardware
+HEVC encode required. No audio. CLI wall time covers model load through
+publication, including decode, interpolation, encode, flush and mux.
+Component times overlap. Fixture construction and separate parity checks
+are excluded. Process time is the external elapsed time including teardown.
+
+| Run order | CLI wall | Process | Output fps | Throughput vs graph |
+|---|---:|---:|---:|---:|
+| combined-phases | 76.26 s | 76.77 s | 70.81 | 2.86× |
+| graph | 217.88 s | 217.91 s | 24.78 | 1.00× |
+| combined-phases repeat | 104.96 s | 105.00 s | 51.45 | 2.08× |
+
+In a separate untimed pass, both engines received the same 2,700 hardware-decoded
+inputs without resets at loop boundaries. All 2,699 pre-encode BGRA midpoints
+matched byte for byte (zero differences across 22,386,585,600 bytes).
+
+Each export contained 2,699 copied frames, 2,699 generated midpoints
+and two tail frames. All 5,400 timestamps and durations matched the 60 fps
+timeline. FFmpeg decoded each movie to native 8-bit YUV420p. Both candidates
+matched graph on every frame (16,796,160,000 bytes per comparison).
+The complete HEVC packet hashes differed. Keeping only coded picture data
+(VCL NAL units 0–31) gave the same SHA-256 for all three exports,
+`31e7b719bc6a2d230286e5c67b46b0f674669f82edeefc7026d8178d7cd4ae7d`.
+
+Only the first optimized export beat the 90-second source duration.
+The one-minute system load average reached 61.09 during the repeat.
+The cause of the variation is unresolved. These ratios compare individual
+runs under variable load. They cannot establish a stable live deadline,
+plugin performance, or generality across native-resolution footage, other
+tiers or other phase counts.
+
+### Reproduction
+
+Use a fresh output directory and set `CLIP` to the original 30 fps clip.
+Hardware encoding may produce a different fixture on another run. Use
+one shared input for all comparisons.
+
+```sh
+cargo build --release --locked
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+export RIFE_SWIFT_REFERENCE="$PWD/native/.build/out/Products/Release"
+d=target/sustained-8
+mkdir "$d"
+ffmpeg -v error -i "$CLIP" -vf 'scale=1920:1080:flags=bicubic,setsar=1,fps=30' \
+  -an -c:v hevc_videotoolbox -allow_sw 0 -bf 0 -b:v 8M -tag:v hvc1 \
+  -video_track_timescale 30000 -color_primaries bt709 -color_trc bt709 \
+  -colorspace bt709 "$d/unit.mp4"
+ffmpeg -v error -stream_loop -1 -i "$d/unit.mp4" -c copy -frames:v 2700 \
+  -tag:v hvc1 -video_track_timescale 30000 "$d/source.mp4"
+for name in combined-phases graph combined-phases-repeat; do
+  export RIFE_METAL_BACKEND=${name%-repeat}
+  /usr/bin/time -p target/release/rife-metal-rs "$d/source.mp4" \
+    -o "$d/$name.mp4" --fps 60 --tier hq --codec hevc --audio none \
+    --stats "$d/$name.json" >"$d/$name.log" 2>&1 || exit 1
+done
+cargo run --release --locked -p rife-runtime --example validate-stream -- \
+  "$d/source.mp4" >"$d/raw.json"
+python3 tests/compare_sustained.py "$d/graph.mp4" "$d/combined-phases.mp4" \
+  "$d/combined-phases-repeat.mp4" >"$d/decoded.json"
+```
