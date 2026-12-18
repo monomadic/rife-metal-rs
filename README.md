@@ -160,6 +160,11 @@ Use `combined32-side` or `combined32-both` to add the same change to
 same fused warp and resize on top of `combined32-both`, select
 `combined32-down84` or `combined32-down842`. Scale 1 stays unchanged.
 
+[Task 6b results](PROFILE.md#task-6b--packed-inputs-for-stages-03) compare
+`early` and `early-padded` for stages 0–3 on Graph. Use `combined-early`
+or `combined-early-padded` on top of `combined32-down842`. Stage 0 always
+uses 15 channels. Stages 1–3 use 28 channels or 32 with zero padding.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner

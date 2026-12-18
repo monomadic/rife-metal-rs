@@ -39,20 +39,27 @@ impl Builder {
         // needs its own prefix, unlike the contiguous bias. The model loader
         // has validated RIFE 4.26 shapes before any graph is built.
         let compact;
+        let padded;
         let (shape, bytes): (&[usize], &[u8]) = match (self.prune_final, name) {
-            (_, "block4.conv0.0.0.weight") if self.pad_input => {
-                // HWIO: append four zero input rows at every spatial tap.
+            (_, name) if self.pad_input && name.ends_with(".conv0.0.0.weight") => {
+                // HWIO: zero four input rows at each spatial tap. Stage 0 stays at 15.
+                let input = 28;
                 anyhow::ensure!(
-                    shape == [3, 3, 28, 16],
+                    shape.len() == 4 && shape[..3] == [3, 3, input] && shape[3] > 0,
                     "unexpected {name} shape: {shape:?}"
                 );
-                compact = bytes
-                    .as_chunks::<{ 28 * 16 * 2 }>()
-                    .0
-                    .iter()
-                    .flat_map(|tap| tap.iter().copied().chain([0; 4 * 16 * 2]))
-                    .collect::<Vec<_>>();
-                (&[3, 3, 32, 16], &compact)
+                let depth = 32;
+                let row = shape[3] * 2;
+                padded = [3, 3, depth, shape[3]];
+                let mut result = vec![0; 9 * depth * row];
+                for (src, dst) in bytes
+                    .chunks_exact(input * row)
+                    .zip(result.chunks_exact_mut(depth * row))
+                {
+                    dst[..src.len()].copy_from_slice(src);
+                }
+                compact = result;
+                (&padded, &compact)
             }
             (true, "block4.lastconv.0.weight") => {
                 anyhow::ensure!(
@@ -348,9 +355,14 @@ pub(crate) fn build_stage(
 ) -> Result<Compiled> {
     let mut g = Builder::new();
     g.prune_final = backend.prunes() && i == 4;
-    let (inputs, x) = if let (4, Some(c)) = (i, backend.gather()) {
+    let depth = if i == 4 {
+        backend.gather()
+    } else {
+        backend.early(i)
+    };
+    let (inputs, x) = if let Some(c) = depth {
         g.pad_input = c == 32;
-        let x = g.input(&[1, ih, iw, c]);
+        let x = g.input(&[1, ih / scale, iw / scale, c]);
         (vec![x.clone()], x)
     } else {
         stage_input(
@@ -441,6 +453,25 @@ fn stage_input(
         )
     };
     (inputs, g.append_flow(x, flow.as_deref(), scale))
+}
+#[cfg(test)]
+pub(crate) fn early_reference(
+    iw: usize,
+    ih: usize,
+    i: usize,
+    backend: Backend,
+) -> Result<Compiled> {
+    let g = Builder::new();
+    let (inputs, x) = stage_input(
+        &g,
+        iw,
+        ih,
+        i,
+        16 >> i,
+        backend.resizes_first(),
+        backend.warp_scale(i),
+    );
+    g.compile(inputs, vec![x])
 }
 #[cfg(test)]
 pub(crate) fn gather_reference(iw: usize, ih: usize) -> Result<Compiled> {

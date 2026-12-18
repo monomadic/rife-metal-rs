@@ -57,6 +57,14 @@ impl Gpu {
         );
         self.compile_kernel("stage4Gather", &source)
     }
+    pub(crate) fn prepare_early(&mut self, reduced: bool) -> Result<()> {
+        let source = format!(
+            "#define REDUCED {}\n{}",
+            u8::from(reduced),
+            include_str!("kernels/early.metal")
+        );
+        self.compile_kernel("earlyGather", &source)
+    }
     pub(crate) fn prepare_downsample(&mut self) -> Result<()> {
         self.compile_kernel("warpDownsample", include_str!("kernels/downsample.metal"))
     }

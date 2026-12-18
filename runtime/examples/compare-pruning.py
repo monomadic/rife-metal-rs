@@ -8,7 +8,11 @@ from statistics import mean, median
 
 BACKENDS = ("graph", "pruned")
 downsample = "--downsample" in sys.argv
-if downsample:
+early = "--early" in sys.argv
+if early:
+    BACKENDS = ("graph", "early", "early-padded", "combined32-down842",
+                "combined-early", "combined-early-padded")
+elif downsample:
     BACKENDS = ("graph", "down84", "down842", "combined32-both",
                 "combined32-down84", "combined32-down842")
 elif "--warp" in sys.argv:
@@ -138,8 +142,8 @@ if __name__ == "__main__":
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
     os.environ.pop("RIFE_PROFILE_PREPACKED", None)
-    if downsample or "--gather" in sys.argv or "--warp" in sys.argv:
-        if "--combined-only" in sys.argv and (downsample or "--warp" in sys.argv):
+    if early or downsample or "--gather" in sys.argv or "--warp" in sys.argv:
+        if "--combined-only" in sys.argv and (early or downsample or "--warp" in sys.argv):
             BACKENDS = BACKENDS[3:]
             if downsample and "--fast" in sys.argv:
                 for width in (1920, 3840):

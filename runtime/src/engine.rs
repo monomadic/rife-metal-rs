@@ -58,13 +58,31 @@ pub enum Backend {
     Down842,
     Combined84,
     Combined842,
+    Early,
+    EarlyPadded,
+    CombinedEarly,
+    CombinedEarlyPadded,
 }
 impl Backend {
+    pub(crate) fn early(self, i: usize) -> Option<usize> {
+        if i >= 4 {
+            return None;
+        }
+        match self {
+            Self::Early | Self::CombinedEarly => Some(if i == 0 { 15 } else { 28 }),
+            Self::EarlyPadded | Self::CombinedEarlyPadded => Some(if i == 0 { 15 } else { 32 }),
+            _ => None,
+        }
+    }
     // The loader validates the exact 16, 8, 4, 2, 1 scale schedule.
     pub(crate) fn warp_scale(self, stage: usize) -> usize {
         match self {
             Self::Down84 | Self::Combined84 if matches!(stage, 1 | 2) => 16 >> stage,
-            Self::Down842 | Self::Combined842 if matches!(stage, 1..=3) => 16 >> stage,
+            Self::Down842 | Self::Combined842 | Self::CombinedEarly | Self::CombinedEarlyPadded
+                if matches!(stage, 1..=3) =>
+            {
+                16 >> stage
+            }
             _ => 1,
         }
     }
@@ -76,7 +94,9 @@ impl Backend {
             | Self::Combined32Both
             | Self::Combined32Side
             | Self::Combined84
-            | Self::Combined842 => Some(32),
+            | Self::Combined842
+            | Self::CombinedEarly
+            | Self::CombinedEarlyPadded => Some(32),
             _ => None,
         }
     }
@@ -90,6 +110,8 @@ impl Backend {
                 | Self::Combined32Side
                 | Self::Combined84
                 | Self::Combined842
+                | Self::CombinedEarly
+                | Self::CombinedEarlyPadded
         )
     }
     pub(crate) fn prunes(self) -> bool {
@@ -112,7 +134,10 @@ pub struct Engine {
     resize_probes: Vec<[Compiled; 2]>,
     #[cfg(test)]
     gather_reference: Option<Compiled>,
+    #[cfg(test)]
+    early_references: Vec<Compiled>,
     backend: Backend,
+    early_buffer: Option<Buffer>,
     packed: Option<(Buffer, usize)>,
     gpu: Gpu,
     pool: Pool,
@@ -176,6 +201,10 @@ impl Engine {
             Ok("warp-side") => Backend::WarpSide,
             Ok("combined32-both") => Backend::Combined32Both,
             Ok("combined32-side") => Backend::Combined32Side,
+            Ok("early") => Backend::Early,
+            Ok("early-padded") => Backend::EarlyPadded,
+            Ok("combined-early") => Backend::CombinedEarly,
+            Ok("combined-early-padded") => Backend::CombinedEarlyPadded,
             Ok("down84") => Backend::Down84,
             Ok("down842") => Backend::Down842,
             Ok("combined32-down84") => Backend::Combined84,
@@ -187,7 +216,7 @@ impl Engine {
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84 or combined32-down842")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84, combined32-down842, early, early-padded, combined-early or combined-early-padded")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -231,7 +260,9 @@ impl Engine {
             Backend::WarpBoth
             | Backend::Combined32Both
             | Backend::Combined84
-            | Backend::Combined842 => Some(true),
+            | Backend::Combined842
+            | Backend::CombinedEarly
+            | Backend::CombinedEarlyPadded => Some(true),
             Backend::WarpSide | Backend::Combined32Side => Some(false),
             _ => None,
         };
@@ -244,6 +275,17 @@ impl Engine {
         let packed = if let Some(c) = backend.gather() {
             gpu.prepare_gather(c)?;
             Some((gpu.buffer(iw * ih * c * 2, false)?, c))
+        } else {
+            None
+        };
+        // Only one stage reads the packing buffer at a time. Stage 3
+        // (half width and height) is the largest early input.
+        let early_buffer = if let Some(c) = backend.early(3) {
+            gpu.prepare_early(backend.warp_scale(1) > 1)?;
+            Some(match &packed {
+                Some((buffer, _)) => buffer.clone(),
+                None => gpu.buffer(iw * ih / 4 * c * 2, false)?,
+            })
         } else {
             None
         };
@@ -346,7 +388,10 @@ impl Engine {
             resize_probes: vec![],
             #[cfg(test)]
             gather_reference: None,
+            #[cfg(test)]
+            early_references: vec![],
             backend,
+            early_buffer,
             packed,
             gpu,
             pool,
@@ -707,7 +752,69 @@ impl Engine {
         let mut feat = 0;
         for (i, stage) in self.stages.iter().enumerate() {
             let out_feat = if i == 0 { 0 } else { 1 - feat };
-            let inputs = if let (4, Some((dst, c))) = (i, &self.packed) {
+            let graph_inputs = || {
+                if i == 0 {
+                    vec![
+                        data(&a.internal, &rgb),
+                        data(&b.internal, &rgb),
+                        data(&a.feature, &f4),
+                        data(&b.feature, &f4),
+                        data(&p.t, &mask),
+                    ]
+                } else {
+                    let s = self.backend.warp_scale(i);
+                    let rgb_down = [1, h / s, w / s, 3];
+                    let feat_down = [1, h / s, w / s, 4];
+                    vec![
+                        data(&a.internal, &rgb),
+                        data(&b.internal, &rgb),
+                        data(&p.t, &mask),
+                        data(&p.warped[0], &rgb_down),
+                        data(&p.warped[1], &rgb_down),
+                        data(&p.wf[0], &feat_down),
+                        data(&p.wf[1], &feat_down),
+                        data(&p.mask[acc], &mask),
+                        data(&p.feat[feat], &f8),
+                        data(&p.flow[acc], &f4),
+                    ]
+                }
+            };
+            let inputs = if let Some(c) = self.backend.early(i) {
+                let dst = self.early_buffer.as_ref().unwrap();
+                let scale = 16 >> i;
+                let (sw, sh) = (w / scale, h / scale);
+                let sources = if i == 0 {
+                    [&a.internal, &b.internal, &a.feature, &b.feature]
+                } else {
+                    [&p.warped[0], &p.warped[1], &p.wf[0], &p.wf[1]]
+                };
+                g.dispatch(
+                    &cb,
+                    "earlyGather",
+                    sw,
+                    sh,
+                    &[
+                        sources[0],
+                        sources[1],
+                        sources[2],
+                        sources[3],
+                        &p.t,
+                        &p.mask[acc],
+                        &p.feat[feat],
+                        &p.flow[acc],
+                        dst,
+                    ],
+                    &[],
+                    &[(9, bytes(&[sw as u32, sh as u32, scale as u32, c as u32]))],
+                )?;
+                #[cfg(test)]
+                if let Some(reference) = self.early_references.get(i) {
+                    cb.finish()?;
+                    self.check_early(reference, &graph_inputs(), i)?;
+                    cb = g.command()?;
+                }
+                vec![data(dst, &[1, sh, sw, c])]
+            } else if let (4, Some((dst, c))) = (i, &self.packed) {
                 g.dispatch(
                     &cb,
                     "stage4Gather",
@@ -735,30 +842,8 @@ impl Engine {
                     cb = g.command()?;
                 }
                 vec![data(dst, &[1, h, w, *c])]
-            } else if i == 0 {
-                vec![
-                    data(&a.internal, &rgb),
-                    data(&b.internal, &rgb),
-                    data(&a.feature, &f4),
-                    data(&b.feature, &f4),
-                    data(&p.t, &mask),
-                ]
             } else {
-                let s = self.backend.warp_scale(i);
-                let rgb_down = [1, h / s, w / s, 3];
-                let feat_down = [1, h / s, w / s, 4];
-                vec![
-                    data(&a.internal, &rgb),
-                    data(&b.internal, &rgb),
-                    data(&p.t, &mask),
-                    data(&p.warped[0], &rgb_down),
-                    data(&p.warped[1], &rgb_down),
-                    data(&p.wf[0], &feat_down),
-                    data(&p.wf[1], &feat_down),
-                    data(&p.mask[acc], &mask),
-                    data(&p.feat[feat], &f8),
-                    data(&p.flow[acc], &f4),
-                ]
+                graph_inputs()
             };
             #[cfg(test)]
             if let Some(probes) = self.resize_probes.get(i) {

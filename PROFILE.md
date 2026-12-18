@@ -969,3 +969,125 @@ python3 runtime/examples/compare-pruning.py /tmp/rife-task5-grid --downsample
 python3 runtime/examples/compare-pruning.py /tmp/rife-task5-combined --downsample --combined-only
 python3 runtime/examples/compare-pruning.py /tmp/rife-task5-fast --downsample --combined-only --fast
 ```
+
+## Task 6b — Packed inputs for stages 0–3
+
+The Metal gather resizes directly into the next convolution's NHWC input.
+At stage 0 it reads RGB, encoder features and the constant phase. Stages
+1–3 also need mask, recurrent features and flow. Each flow component
+rounds to half after the four-tap average and before displacement scaling.
+On the combined path, the kernel reads Task 5's already resized RGB and
+feature pairs directly. Stage 4 remains unchanged.
+
+| Variant | Base | Stage 0 | Stages 1–3 |
+|---|---|---:|---:|
+| early | Graph | 15 | 28 |
+| early-padded | Graph | 15 | 32 |
+| combined-early | combined32-down842 | 15 | 28 |
+| combined-early-padded | combined32-down842 | 15 | 32 |
+
+The padded paths append four zeros per pixel and four zero input rows to
+each spatial tap of the first convolution in stages 1–3. Combined variants
+reuse the existing stage 4 buffer in command order. Standalone variants
+allocate one buffer large enough for stage 3, a quarter of the internal
+pixel count times the selected depth times two bytes.
+
+### Rejected stage 0 padding
+
+The initial 16/32 experiment matched at 1080p and 4K but changed outputs
+in five of twelve grid cases. Padding just stage 0 reproduced the failures,
+including 6,342 changed BGRA bytes over nine frames at 128×64 HQ. Padding
+only stage 1, 2 or 3 passed all six small cases individually. Changing
+the convolution shape may change the arithmetic selected by MPSGraph.
+The exact internal mechanism is unconfirmed. The 16-channel option was
+removed. In an exploratory 48-pair 1080p HQ run, 16/32 took 36.044 ms
+combined versus 36.328 ms for 15/28. This comparison changes two widths
+and cannot attribute the difference to stage 0. It is excluded below.
+
+### Paired measurements
+
+M4 Pro, release builds, warmed alternating calls on an active desktop.
+All times include packing. Means are ms per call, excluding decode and
+encode. The last number of each case is the phase count, so a three-phase
+call produces three frames. The split row sums separately synchronised
+stage 0–3 commands at 1080p HQ. 4K HQ used separate triplets to limit
+memory. Gains are throughput relative to each triplet's own base in
+28 / 32 order. Standalone replaces the original input concatenations and
+resizes, so its savings overlap with Tasks 2 and 5.
+
+| Case | Pairs | Graph | 28 | 32 | combined32-down842 | +28 | +32 | Standalone gain | Incremental gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 24 | 79.515 | 52.166 | 51.468 | 36.507 | 34.758 | 34.318 | +52.43% / +54.49% | +5.03% / +6.38% |
+| plugin-1920-balanced-1 | 24 | 22.786 | 18.282 | 18.130 | 14.415 | 14.321 | 14.207 | +24.64% / +25.68% | +0.66% / +1.47% |
+| plugin-1920-fast-1 | 24 | 10.270 | 9.803 | 9.689 | 8.808 | 8.852 | 8.734 | +4.76% / +5.99% | -0.50% / +0.85% |
+| plugin-1920-hq-1 | 48 | 83.647 | 54.678 | 54.121 | 39.081 | 37.409 | 36.747 | +52.98% / +54.56% | +4.47% / +6.35% |
+| plugin-1920-hq-3 | 24 | 236.547 | 152.563 | 150.779 | 106.641 | 101.041 | 100.197 | +55.05% / +56.88% | +5.54% / +6.43% |
+| plugin-3840-balanced-1 | 24 | 91.878 | 63.457 | 65.082 | 48.033 | 45.713 | 45.093 | +44.79% / +41.17% | +5.08% / +6.52% |
+| plugin-3840-fast-1 | 24 | 31.611 | 26.876 | 26.867 | 22.894 | 22.555 | 22.353 | +17.62% / +17.66% | +1.51% / +2.42% |
+| plugin-3840-hq-1 | 24 | 330.526 | 213.231 | 211.496 | 146.686 | 137.319 | 136.386 | +55.01% / +56.28% | +6.82% / +7.55% |
+| split stages 0–3 | 24 | 45.897 | 18.695 | 18.292 | 19.900 | 18.344 | 17.795 | +145.50% / +150.91% | +8.48% / +11.83% |
+
+Paired plugin comparisons for 15/32. P95 is nearest rank. Times in ms.
+
+| Case | Base | Median paired saving | Wins | Base P95 | 15/32 P95 |
+|---|---|---:|---:|---:|---:|
+| plugin-1920-hq-1 | Graph | 28.279 | 48/48 | 91.364 | 59.618 |
+| plugin-1920-hq-1 | combined32-down842 | 2.162 | 46/48 | 43.436 | 40.386 |
+| plugin-3840-hq-1 | Graph | 118.208 | 24/24 | 350.527 | 220.733 |
+| plugin-3840-hq-1 | combined32-down842 | 11.391 | 23/24 | 154.388 | 143.093 |
+
+Longer combined-only comparison with 96 matched one-phase plugin calls.
+The base is combined32-down842.
+
+| Case | Variant | Mean ms | P95 ms | Median paired saving ms | Wins | Throughput gain |
+|---|---|---:|---:|---:|---:|---:|
+| plugin-1920-hq-1 | base | 38.832 | 41.535 | — | — | — |
+| plugin-1920-hq-1 | 28 | 37.251 | 39.645 | 1.538 | 89/96 | +4.24% |
+| plugin-1920-hq-1 | 32 | 36.742 | 38.631 | 1.984 | 94/96 | +5.69% |
+
+Prefer combined-early-padded for HQ on this machine. It beat the native
+width combined path in 65/96 calls by a paired median of 0.462 ms. The
+main benefit came from stage 3. In the split diagnostic its mean fell
+from 9.275 to 7.654 ms including packing. Stages 0–2 together saved
+0.484 ms. At 1080p Fast the mean saving against the base was only
+0.074 ms. These are warmed runtime and plugin timings on one device,
+not sustained export measurements.
+
+### Accuracy
+
+Each retained variant matched all 1,153,088,784 logical half values at
+the four packed convolution inputs, checked against separate MPSGraph
+executables on the same live feeds. Both padded variants also produced
+positive-zero bits for every one of the 163,683,072 padding values per
+variant. The checks read back each stage before buffer reuse. They are
+test-only and absent from the timing runs.
+
+Each variant matched Graph on 623,554,560 raw stage 4 flow and mask
+values and 1,121,555,376 BGRA bytes. Coverage was 128×64, padded 130×66,
+1080p and 4K, all three tiers, three cached pairs and phases 0.2, 0.5
+and 0.8. Exactness is specific to these fixtures and device.
+
+Each variant also passed 108 independent Swift RGB16 comparisons, the
+legacy stream-history check and 19 plugin tests. The 60 predicted
+midpoints on the Task 4 real clip matched Graph byte for byte before
+encoding. This clip was scaled from 720×720 and padded to 1920×1080.
+The original native 1080p handheld and broader multi-clip suite remain
+unverified.
+
+### Reproduce Task 6b
+
+Build the Task 0 release examples and set `RIFE_SWIFT_REFERENCE` as for
+Task 6a. Use fresh benchmark directories. The video test accepts raw
+1920×1080 BGRA on stdin.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib early_ -- --ignored --nocapture --test-threads=1
+ffmpeg -loglevel error -i "$CLIP" -frames:v 121 -vf 'scale=1080:1080,pad=1920:1080:420:0' -pix_fmt bgra -f rawvideo - | cargo test --release --locked -p rife-runtime --lib fused_video_midpoints -- --ignored --nocapture
+for backend in early early-padded combined-early combined-early-padded; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task6b-grid --early
+python3 runtime/examples/compare-pruning.py /tmp/rife-task6b-combined --early --combined-only
+```

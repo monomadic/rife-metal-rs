@@ -2,6 +2,48 @@ use super::*;
 use crate::{abi, graph::Builder};
 
 impl Engine {
+    pub(super) fn check_early(
+        &self,
+        reference: &Compiled,
+        inputs: &[objc2::rc::Retained<objc2_metal_performance_shaders_graph::MPSGraphTensorData>],
+        i: usize,
+    ) -> Result<()> {
+        let s = 16 >> i;
+        let (w, h) = (self.iw / s, self.ih / s);
+        let n = w * h;
+        let c = self.backend.early(i).unwrap();
+        let logical = if i == 0 { 15 } else { 28 };
+        let expected = self.gpu.buffer(n * logical * 2, true)?;
+        let actual = self.gpu.buffer(n * c * 2, true)?;
+        let cb = self.gpu.command()?;
+        reference.encode(&cb, inputs, &[data(&expected, &[1, h, w, logical])]);
+        unsafe {
+            let enc = cb.cb.commandBuffer().blitCommandEncoder().unwrap();
+            enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                self.early_buffer.as_ref().unwrap(),
+                0,
+                &actual,
+                0,
+                n * c * 2,
+            );
+            enc.endEncoding();
+        }
+        cb.finish()?;
+        let (a, b) = unsafe {
+            (
+                std::slice::from_raw_parts(expected.contents().as_ptr().cast::<u16>(), n * logical),
+                std::slice::from_raw_parts(actual.contents().as_ptr().cast::<u16>(), n * c),
+            )
+        };
+        for (j, (x, y)) in a.chunks_exact(logical).zip(b.chunks_exact(c)).enumerate() {
+            ensure!(
+                x == &y[..logical] && y[logical..].iter().all(|v| *v == 0),
+                "stage {i} pixel {j} expected {x:?} got {y:?}"
+            );
+        }
+        Ok(())
+    }
+
     // Reuse live stage feeds once the preceding warps have completed. Keep
     // temporary readbacks inside this pool, especially for 4K frames.
     pub(super) fn compare_resize_stage(
@@ -266,6 +308,12 @@ fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
             let open = |backend| Engine::new_with_backend(w, h, tier, &model, &shader, backend);
             let mut a = open(Backend::Graph)?;
             let mut b = open(candidate)?;
+            if candidate.early(0).is_some() {
+                for i in 0..4 {
+                    b.early_references
+                        .push(graph::early_reference(b.iw, b.ih, i, candidate)?);
+                }
+            }
             if candidate.gather().is_some() {
                 b.gather_reference = Some(graph::gather_reference(b.iw, b.ih)?);
             }
@@ -577,6 +625,10 @@ fn fused_video_midpoints() -> Result<()> {
         Backend::Down842,
         Backend::Combined84,
         Backend::Combined842,
+        Backend::Early,
+        Backend::EarlyPadded,
+        Backend::CombinedEarly,
+        Backend::CombinedEarlyPadded,
     ]
     .into_iter()
     .map(|backend| Engine::new_with_backend(w, h, "hq", &model, &shader, backend))
@@ -626,4 +678,28 @@ fn downsample_combined84() -> Result<()> {
 #[ignore = "requires Metal and RIFE resources"]
 fn downsample_combined842() -> Result<()> {
     cached_parity(Backend::Combined842, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn early_native_width() -> Result<()> {
+    cached_parity(Backend::Early, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn early_padded() -> Result<()> {
+    cached_parity(Backend::EarlyPadded, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn early_combined_native_width() -> Result<()> {
+    cached_parity(Backend::CombinedEarly, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn early_combined_padded() -> Result<()> {
+    cached_parity(Backend::CombinedEarlyPadded, false)
 }
