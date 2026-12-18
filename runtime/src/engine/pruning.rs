@@ -2,6 +2,63 @@ use super::*;
 use crate::{abi, graph::Builder};
 
 impl Engine {
+    // Reuse live stage feeds once the preceding warps have completed. Keep
+    // temporary readbacks inside this pool, especially for 4K frames.
+    pub(super) fn compare_resize_stage(
+        &self,
+        i: usize,
+        probes: &[Compiled; 2],
+        inputs: &[objc2::rc::Retained<objc2_metal_performance_shaders_graph::MPSGraphTensorData>],
+    ) -> Result<()> {
+        objc2::rc::autoreleasepool(|_| -> Result<()> {
+            let (h, w) = (self.ih, self.iw);
+            let s = 16 >> i;
+            let shapes = [
+                [1, h, w, 4],
+                [1, h, w, 1],
+                [1, h, w, 8],
+                [1, h / s, w / s, if i == 0 { 15 } else { 28 }],
+            ];
+            let run = |probe: &Compiled| -> Result<Vec<Buffer>> {
+                let buffers = shapes
+                    .iter()
+                    .map(|shape| self.gpu.buffer(shape.iter().product::<usize>() * 2, true))
+                    .collect::<Result<Vec<_>>>()?;
+                let outputs = buffers
+                    .iter()
+                    .zip(shapes)
+                    .map(|(buf, shape)| data(buf, &shape))
+                    .collect::<Vec<_>>();
+                let cb = self.gpu.command()?;
+                probe.encode(&cb, inputs, &outputs);
+                cb.finish()?;
+                Ok(buffers)
+            };
+            let a = run(&probes[0])?;
+            let b = run(&probes[1])?;
+            for j in [3, 0, 1, 2] {
+                let label = ["flow", "mask", "features", "conv0 input"][j];
+                let n = shapes[j].iter().product::<usize>();
+                // Shared output buffers are fully written and both commands
+                // completed. Compare raw half bits, including signed zeros.
+                let (left, right) = unsafe {
+                    (
+                        std::slice::from_raw_parts(a[j].contents().as_ptr().cast::<u16>(), n),
+                        std::slice::from_raw_parts(b[j].contents().as_ptr().cast::<u16>(), n),
+                    )
+                };
+                if let Some(k) = left.iter().zip(right).position(|(x, y)| x != y) {
+                    anyhow::bail!(
+                        "stage {i} {label}[{k}] differs: {:04x} vs {:04x}",
+                        left[k],
+                        right[k]
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
     // Capture once the real phase has completed, before scratch is reused.
     pub(super) fn read_final_stage(&self) -> Result<Vec<u16>> {
         let cb = self.gpu.command()?;
@@ -73,6 +130,20 @@ fn shuffle_impulses() -> Result<()> {
 #[test]
 #[ignore = "requires Metal and RIFE resources"]
 fn cached_pruning_parity() -> Result<()> {
+    cached_parity(Backend::Pruned, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn cached_resize_parity() -> Result<()> {
+    cached_parity(Backend::ResizeFirst, false)?;
+    cached_parity(Backend::Combined, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn resize_intermediates() -> Result<()> {
+    cached_parity(Backend::ResizeFirst, true)
+}
+fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
     let (model, shader) = abi::resources()?;
     let mut mismatches = 0;
     let mut samples = 0;
@@ -80,7 +151,14 @@ fn cached_pruning_parity() -> Result<()> {
         for tier in ["hq", "balanced", "fast"] {
             let open = |backend| Engine::new_with_backend(w, h, tier, &model, &shader, backend);
             let mut a = open(Backend::Graph)?;
-            let mut b = open(Backend::Pruned)?;
+            let mut b = open(candidate)?;
+            if probe {
+                let weights = Weights::load(&model)?;
+                for i in 0..4 {
+                    let build = |first| graph::resize_probe(&weights, b.iw, b.ih, i, first);
+                    b.resize_probes.push([build(false)?, build(true)?]);
+                }
+            }
             let mut diffs = [0usize; 3];
             let n = a.iw * a.ih;
             let mut seed = 673u32;
@@ -124,7 +202,7 @@ fn cached_pruning_parity() -> Result<()> {
                     samples += n * 5;
                 }
             }
-            println!("{w}x{h} {tier} mismatches flow/mask/BGRA {diffs:?}");
+            println!("{candidate:?} {w}x{h} {tier} mismatches flow/mask/BGRA {diffs:?}");
             mismatches += diffs.iter().sum::<usize>();
         }
     }

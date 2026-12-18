@@ -319,3 +319,138 @@ export RIFE_METAL_RESOURCES="$PWD/target/release"
 cargo test --release --locked -p rife-runtime --lib pruning -- --ignored --test-threads=1 --nocapture
 python3 runtime/examples/compare-pruning.py /tmp/rife-task1
 ```
+
+## Task 2 · Resize before concatenation
+
+Measured 2026-12-19 on the same M4 Pro, macOS 26.5, AC and model resources
+as Task 0. The default remains `graph`. Select a variant with
+`RIFE_METAL_BACKEND` before creating the engine.
+
+| Backend | Stages 0–3 | Stage 4 |
+|---|---|---|
+| `graph` | Concatenate then resize | All 13 channels |
+| `pruned` (Task 1) | Concatenate then resize | Five retained channels |
+| `resize-first` (Task 2) | Resize sources then concatenate | All 13 channels |
+| `combined` | Resize sources then concatenate | Five retained channels |
+
+The same NHWC bilinear operation now acts on five sources in stage 0 and
+seven sources in stages 1–3 before concatenation. Each source uses the
+original sampling settings. The flow resize, displacement scaling and
+append remain separate. Task 2 leaves all weights, the scale-1 input,
+frame preparation, caching and warps alone. No new Metal kernels.
+
+### Method
+
+One warmed release process per backend, paced by a single driver. For each
+input pair, all four processes evaluate the same fixture sequentially.
+A balanced Latin square rotates the order so that each backend occupies
+each position equally often for each source frame. Driver waits and input
+construction sit outside the timers. As in Task 1, each process primes
+once and warms up on three pairs. The bare and split runs use the profiling
+feature. The Abner plugin uses normal cancellation and no profiling feature.
+These numbers exclude decoding and encoding.
+
+The desktop was active. Switchblade used about 308% CPU at the start.
+Load changed between cases. Only compare variants within the same row,
+never against the absolute times of Task 0 or Task 1. Each value is mean
+wall ms per pair, including all three phases for 30→120. Percentages
+measure generated throughput (baseline time / candidate time − 1).
+
+### Four-way comparison
+
+The suffix is the number of generated phases. The last three columns show
+Task 2 alone versus Graph, both changes versus Graph, and the incremental
+effect of adding Task 2 to Task 1.
+
+| Case | Pairs | Graph | Task 1 | Task 2 | Both | 2 vs Graph | Both vs Graph | Both vs 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 64 | 79.152 | 75.121 | 53.865 | 49.879 | +46.95% | +58.69% | +50.60% |
+| plugin-1920-balanced-1 | 32 | 35.618 | 34.327 | 29.623 | 27.889 | +20.24% | +27.71% | +23.09% |
+| plugin-1920-fast-1 | 32 | 14.488 | 13.681 | 13.652 | 13.069 | +6.12% | +10.86% | +4.68% |
+| plugin-1920-hq-1 | 64 | 104.093 | 99.429 | 69.505 | 64.822 | +49.76% | +60.58% | +53.39% |
+| plugin-1920-hq-3 | 32 | 357.583 | 337.490 | 255.809 | 237.262 | +39.79% | +50.71% | +42.24% |
+| plugin-3840-balanced-1 | 32 | 138.155 | 136.885 | 106.006 | 101.599 | +30.33% | +35.98% | +34.73% |
+| plugin-3840-fast-1 | 32 | 74.534 | 78.026 | 72.471 | 73.855 | +2.85% | +0.92% | +5.65% |
+| plugin-3840-hq-1 | 32 | 481.768 | 458.857 | 376.099 | 348.690 | +28.10% | +38.17% | +31.59% |
+
+For 1080p HQ at one phase, Task 2 alone saved 34.59 ms on average
+(median paired saving 34.64 ms). The combined path saved 39.27 ms
+(median paired saving 39.39 ms). Both beat Graph on all 64 pairs.
+At 4K HQ, the same comparisons won 29/32 and 31/32 pairs respectively.
+The 4K fast result was noisy. The combined path won 22/32 pairs but the
+mean was only 0.68 ms lower. Treat this as inconclusive.
+
+### What changed inside the graph
+
+Separate 1080p HQ diagnostic run, 64 pairs per path. Times below are mean
+ms per full stage with the extra Task 0 waits. Stage times include the new
+resize operations. Their net effect is visible even though the individual
+Metal dispatches inside MPSGraph were not traced.
+
+| Stage | Graph | Task 2 | Both | Task 2 saving |
+|---|---:|---:|---:|---:|
+| 0 | 7.228 | 2.741 | 2.727 | 4.487 |
+| 1 | 10.650 | 3.088 | 3.094 | 7.562 |
+| 2 | 12.554 | 4.876 | 4.884 | 7.678 |
+| 3 | 16.040 | 9.646 | 9.589 | 6.394 |
+| 4 | 20.772 | 20.783 | 16.862 | −0.011 |
+
+Task 2 cut the summed time for stages 0–3 from 46.47 to 20.35 ms.
+Each improved in all 64 comparisons. Stage 4 stayed effectively flat
+unless Task 1 was enabled. The 26.12 ms reduction across the first four
+stages is close to the uninterrupted bare runtime saving of 25.29 ms.
+The measurements establish that reordering the graph pays off. They
+cannot determine exactly how many bytes MPSGraph materialised.
+
+### Exactness
+
+The Task 1 cached grid covers all three tiers at 128×64, 130×66, 1080p
+and 4K, three pairs per case and phases 0.2, 0.5 and 0.8. For **each**
+candidate against Graph, the normal stage graphs produced zero bit
+differences across 623,554,560 retained stage 4 f16 flow and mask values
+and 1,121,555,376 BGRA output bytes in 108 generated frames.
+
+A separate diagnostic test replayed the live stage feeds through both
+operation orders before each stage 0–3 execution. The comparison included
+the scaled flow channels at the first convolution input. All 1,153,088,784
+input f16 values and 6,484,967,424 f16 output values (flow, mask and
+features) matched bit for bit across 432 stage comparisons. Requesting
+extra graph outputs can change compilation, so these probes supplement
+the normal graph comparison. No readbacks run in the benchmarks.
+
+Each candidate also matched the separate Swift oracle on all 108 RGB16
+outputs and passed the legacy stream-history test and all 19 Abner plugin
+unit tests. This verifies the tested fixtures and MPSGraph implementation.
+
+### Independent repeat
+
+After validation, two cases were rerun for 64 pairs each with the same
+four-way driver. Background load was lower at launch. All results below
+are plugin processing at one phase.
+
+| Case | Graph ms | Task 1 ms | Task 2 ms | Both ms | 2 vs Graph | Both vs Graph | Both vs 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1080p HQ | 82.796 | 78.329 | 56.206 | 51.966 | +47.31% | +59.33% | +50.73% |
+| 4K fast | 36.255 | 35.704 | 30.841 | 29.830 | +17.56% | +21.54% | +19.69% |
+
+Task 2 and the combination both won all 64 HQ pairs again. Their paired
+median savings were 26.13 and 29.95 ms. The combined mean was still
+18.67 ms above the 33.3 ms budget. At 4K fast, Task 2 won 64/64 and the
+combination won 63/64. The size of that gain varied substantially between
+runs. No idle-machine or full-export claim follows from these timings.
+
+### Reproduce Task 2
+
+Use the release builds from Task 0. The driver takes a fresh directory.
+For the Swift comparison, set `RIFE_SWIFT_REFERENCE` to the preserved
+Swift library and resource bundles.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib resize -- --ignored --test-threads=1 --nocapture
+for backend in resize-first combined; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task2 --resize
+```

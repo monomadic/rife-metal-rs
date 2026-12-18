@@ -1,4 +1,4 @@
-use crate::weights::Weights;
+use crate::{engine::Backend, weights::Weights};
 use anyhow::{Context as _, Result};
 use metal_bridge::{shape_array, Context};
 use objc2::{rc::Retained, AnyThread, Message};
@@ -189,6 +189,10 @@ impl Builder {
         if scale != 1 {
             x = self.resize(&x, 1.0 / scale as f64);
         }
+        let x = self.append_flow(x, flow, scale);
+        self.block_from_input(w, x, i, scale)
+    }
+    fn append_flow(&self, mut x: T, flow: Option<&MPSGraphTensor>, scale: usize) -> T {
         if let Some(flow) = flow {
             let f = if scale == 1 {
                 flow.retain()
@@ -200,6 +204,9 @@ impl Builder {
             };
             x = self.cat(&[x, f]);
         }
+        x
+    }
+    fn block_from_input(&self, w: &Weights, mut x: T, i: usize, scale: usize) -> Result<Vec<T>> {
         let p = format!("block{i}");
         for j in 0..2 {
             x = self.leaky(
@@ -306,7 +313,7 @@ pub fn head(w: &Weights, iw: usize, ih: usize) -> Result<Compiled> {
     g.compile(vec![x], vec![y])
 }
 pub fn stage(w: &Weights, iw: usize, ih: usize, i: usize, scale: usize) -> Result<Compiled> {
-    build_stage(w, iw, ih, i, scale, false)
+    build_stage(w, iw, ih, i, scale, Backend::Graph)
 }
 pub(crate) fn build_stage(
     w: &Weights,
@@ -314,17 +321,47 @@ pub(crate) fn build_stage(
     ih: usize,
     i: usize,
     scale: usize,
-    prune_final: bool,
+    backend: Backend,
 ) -> Result<Compiled> {
     let mut g = Builder::new();
-    g.prune_final = prune_final && i == 4;
+    g.prune_final = backend.prunes() && i == 4;
+    let (inputs, x) = stage_input(&g, iw, ih, i, scale, backend.resizes_first());
+    let outputs = g.block_from_input(w, x, i, scale)?;
+    g.compile(inputs, outputs)
+}
+
+fn stage_input(
+    g: &Builder,
+    iw: usize,
+    ih: usize,
+    i: usize,
+    scale: usize,
+    resize_first: bool,
+) -> (Vec<T>, T) {
+    // Spatial interpolation is channel-independent. Flow is always resized
+    // separately because its displacement also changes with the scale.
+    let join = |sources: &[T]| {
+        if scale == 1 {
+            return g.cat(sources);
+        }
+        let factor = 1.0 / scale as f64;
+        if resize_first {
+            let small: Vec<_> = sources
+                .iter()
+                .map(|source| g.resize(source, factor))
+                .collect();
+            g.cat(&small)
+        } else {
+            g.resize(&g.cat(sources), factor)
+        }
+    };
     let image = || g.input(&[1, ih, iw, 3]);
     let feature = || g.input(&[1, ih, iw, 4]);
     let mask = || g.input(&[1, ih, iw, 1]);
     let (a, b, t) = (image(), image(), mask());
     let (inputs, x, flow) = if i == 0 {
         let (f0, f1) = (feature(), feature());
-        let x = g.cat(&[a.clone(), b.clone(), f0.clone(), f1.clone(), t.clone()]);
+        let x = join(&[a.clone(), b.clone(), f0.clone(), f1.clone(), t.clone()]);
         (vec![a, b, f0, f1, t], x, None)
     } else {
         let (w0, w1, f0, f1, m, f, flow) = (
@@ -336,7 +373,7 @@ pub(crate) fn build_stage(
             g.input(&[1, ih, iw, 8]),
             feature(),
         );
-        let x = g.cat(&[
+        let x = join(&[
             w0.clone(),
             w1.clone(),
             f0.clone(),
@@ -351,7 +388,23 @@ pub(crate) fn build_stage(
             Some(flow),
         )
     };
-    let outputs = g.block(w, x, flow.as_deref(), i, scale)?;
+    (inputs, g.append_flow(x, flow.as_deref(), scale))
+}
+// Separate diagnostic executable. Exposing the intermediate may change
+// compilation, so the production executables are also tested end to end.
+#[cfg(test)]
+pub(crate) fn resize_probe(
+    w: &Weights,
+    iw: usize,
+    ih: usize,
+    i: usize,
+    resize_first: bool,
+) -> Result<Compiled> {
+    let g = Builder::new();
+    let scale = w.header.scale_list[i];
+    let (inputs, x) = stage_input(&g, iw, ih, i, scale, resize_first);
+    let mut outputs = g.block_from_input(w, x.clone(), i, scale)?;
+    outputs.push(x);
     g.compile(inputs, outputs)
 }
 pub fn addition(iw: usize, ih: usize, c: usize) -> Result<Compiled> {

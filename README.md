@@ -136,6 +136,10 @@ experimental `RIFE_METAL_BACKEND=pruned` path, which skips eight unused feature
 channels in the last stage. The default is `graph`. Both use the same model
 and shaders. Set the variable before opening the engine or plugin session.
 
+[Task 2 results](PROFILE.md#task-2--resize-before-concatenation) compare all
+four options. Use `RIFE_METAL_BACKEND=resize-first` for the stage 0–3 input
+change alone, or `RIFE_METAL_BACKEND=combined` to also prune stage 4.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner

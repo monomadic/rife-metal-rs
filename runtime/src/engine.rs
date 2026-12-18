@@ -35,6 +35,16 @@ pub enum Backend {
     #[default]
     Graph,
     Pruned,
+    ResizeFirst,
+    Combined,
+}
+impl Backend {
+    pub(crate) fn prunes(self) -> bool {
+        matches!(self, Self::Pruned | Self::Combined)
+    }
+    pub(crate) fn resizes_first(self) -> bool {
+        matches!(self, Self::ResizeFirst | Self::Combined)
+    }
 }
 #[cfg(test)]
 mod pruning;
@@ -42,6 +52,8 @@ mod pruning;
 pub struct Engine {
     #[cfg(test)]
     captures: Option<Vec<Vec<u16>>>,
+    #[cfg(test)]
+    resize_probes: Vec<[Compiled; 2]>,
     backend: Backend,
     gpu: Gpu,
     pool: Pool,
@@ -95,9 +107,13 @@ pub fn timestep_half(value: f32) -> u16 {
 impl Engine {
     pub fn new(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
         let backend = match std::env::var("RIFE_METAL_BACKEND").as_deref() {
+            Ok("resize-first") => Backend::ResizeFirst,
+            Ok("combined") => Backend::Combined,
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
-            _ => anyhow::bail!("expected RIFE_METAL_BACKEND=graph or pruned"),
+            _ => {
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first or combined")
+            }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
     }
@@ -142,7 +158,7 @@ impl Engine {
             .scale_list
             .iter()
             .enumerate()
-            .map(|(i, &s)| graph::build_stage(&weights, iw, ih, i, s, backend == Backend::Pruned))
+            .map(|(i, &s)| graph::build_stage(&weights, iw, ih, i, s, backend))
             .collect::<Result<Vec<_>>>()?;
         let add_flow = graph::addition(iw, ih, 4)?;
         let add_mask = graph::addition(iw, ih, 1)?;
@@ -225,6 +241,8 @@ impl Engine {
         Ok(Self {
             #[cfg(test)]
             captures: None,
+            #[cfg(test)]
+            resize_probes: vec![],
             backend,
             gpu,
             pool,
@@ -588,6 +606,12 @@ impl Engine {
                     data(&p.flow[acc], &f4),
                 ]
             };
+            #[cfg(test)]
+            if let Some(probes) = self.resize_probes.get(i) {
+                cb.finish()?;
+                self.compare_resize_stage(i, probes, &inputs)?;
+                cb = g.command()?;
+            }
             if i == 0 {
                 stage.encode(
                     &cb,
@@ -601,7 +625,7 @@ impl Engine {
             } else {
                 let flow = data(&p.raw_flow, &f4);
                 let raw_mask = data(&p.raw_mask, &mask);
-                if self.backend == Backend::Pruned && i + 1 == self.stages.len() {
+                if self.backend.prunes() && i + 1 == self.stages.len() {
                     stage.encode(&cb, &inputs, &[flow, raw_mask]);
                 } else {
                     stage.encode(
