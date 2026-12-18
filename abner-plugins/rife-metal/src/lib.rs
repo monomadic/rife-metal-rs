@@ -9,6 +9,8 @@ use abner_processor_api::{
 use abner_processor_api::{Capabilities, Category, InputRequirement, Role};
 use serde::{Deserialize, Serialize};
 
+pub use abner_processor_api::export_plugin;
+
 pub fn factories() -> Vec<Box<dyn Factory>> {
     vec![Box::new(Interpolate)]
 }

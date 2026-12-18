@@ -46,3 +46,46 @@ covers seven actual native decode → RIFE → ProRes mux cases at 24/25/30/50,
 23.976 and 29.97 fps, preserving source duration to within 2 µs. On-grid source
 samples remain exact. No claim of 16-bit generated precision or image quality
 improvement is made by these performance changes.
+
+## Switchblade playback feasibility, 2026-12-19
+
+Timing requires runtime revision 53c2de9 from the local development checkout. The combined-phases backend is absent from the base branch.
+
+M4 Pro, release dylib, opt-in combined-phases backend, one midpoint per
+30 fps source interval. Four synthetic RGB16 frames repeat after priming
+and three warmup pairs. Times cover the loaded session's process call.
+Each row has 64 pairs. The 30→60 budget is 33.33 ms per pair.
+
+| Output | Tier | Mean ms | P95 ms | Max ms | Over budget |
+|---|---|---:|---:|---:|---:|
+| 1080p | Fast | 8.11 | 9.39 | 11.17 | 0 |
+| 1080p | Balanced | 11.63 | 12.32 | 12.61 | 0 |
+| 1080p | HQ | 26.76 | 27.55 | 48.56 | 1 |
+| 2160p | Fast | 19.13 | 23.30 | 25.17 | 0 |
+| 2160p | Balanced | 34.15 | 35.46 | 35.86 | 55 |
+| 2160p | HQ | 95.79 | 101.70 | 120.25 | 64 |
+
+Start with one Quickview stream at 1080p Balanced or native 4K Fast.
+Switchblade currently fits frames to RGBA8 and defaults to 1080p height.
+For a separate Switchblade integration use libRifeNative's pair API,
+budget for RGB16 conversion or add an RGBA8 path. Prewarm off the render
+thread, buffer a future source frame, reset on seek and present originals
+when predictions are late. Measure presentation misses including decode,
+conversion, upload and concurrent grid rendering before enabling by default.
+These short runs exclude those costs and startup. 24→60 requires 48
+predictions/s for exact timestamps (12 originals align), so test that
+cadence separately.
+
+```sh
+cd abner-plugins/rife-metal
+cargo build --release --locked
+cargo build --release --locked --example profile_plugin
+export RIFE_PROFILE_PLUGIN_DIR="$PWD/target/release" RIFE_METAL_BACKEND=combined-phases
+for w in 1920 3840; do
+  for tier in fast balanced hq; do
+    target/release/examples/profile_plugin "$w" "$tier" 1 64
+  done
+done
+```
+
+Use process rows with index 4 and above. P95 is the 61st sorted time.

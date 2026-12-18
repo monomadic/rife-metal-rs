@@ -3,9 +3,18 @@
 version = 4
 
 [[package]]
+name = "abner-dylib-plugins"
+version = "0.1.0"
+source = "git+https://github.com/monomadic/abner?rev=94fd69160e977d4ea6f42bb4065534a4193c339e#94fd69160e977d4ea6f42bb4065534a4193c339e"
+dependencies = [
+ "abner-processor-api",
+ "libloading",
+]
+
+[[package]]
 name = "abner-processing"
 version = "0.1.0"
-source = "git+https://github.com/monomadic/abner?rev=2b0b50e6c4bffc85669063952d318e3359f6cdb1#2b0b50e6c4bffc85669063952d318e3359f6cdb1"
+source = "git+https://github.com/monomadic/abner?rev=94fd69160e977d4ea6f42bb4065534a4193c339e#94fd69160e977d4ea6f42bb4065534a4193c339e"
 dependencies = [
  "abner-processor-api",
  "filmcraft-codecs",
@@ -28,7 +37,7 @@ dependencies = [
 [[package]]
 name = "abner-processor-api"
 version = "0.2.0"
-source = "git+https://github.com/monomadic/abner?rev=2b0b50e6c4bffc85669063952d318e3359f6cdb1#2b0b50e6c4bffc85669063952d318e3359f6cdb1"
+source = "git+https://github.com/monomadic/abner?rev=94fd69160e977d4ea6f42bb4065534a4193c339e#94fd69160e977d4ea6f42bb4065534a4193c339e"
 dependencies = [
  "base64",
  "serde",
@@ -39,6 +48,7 @@ dependencies = [
 name = "abner-rife-metal"
 version = "0.1.0"
 dependencies = [
+ "abner-dylib-plugins",
  "abner-processing",
  "abner-processor-api",
  "anyhow",
@@ -898,7 +908,7 @@ dependencies = [
 [[package]]
 name = "moover"
 version = "0.1.0"
-source = "git+https://github.com/monomadic/moover?rev=51e3be9130a7be948042d87f037e0ca25cde1737#51e3be9130a7be948042d87f037e0ca25cde1737"
+source = "git+https://github.com/monomadic/frontload?rev=0145e341ebd2397149a05a55d24440361c4780f8#0145e341ebd2397149a05a55d24440361c4780f8"
 dependencies = [
  "mp4-atom",
 ]
@@ -1353,6 +1363,13 @@ dependencies = [
  "bytemuck",
  "font-types",
  "once_cell",
+]
+
+[[package]]
+name = "rife-metal-plugin"
+version = "0.1.0"
+dependencies = [
+ "abner-rife-metal",
 ]
 
 [[package]]

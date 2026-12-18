@@ -3,9 +3,19 @@ mod common;
 use abner_processor_api::Frame;
 fn main() -> anyhow::Result<()> {
     let (w, h, tier, k, n) = common::args();
+    let mut registry = abner_processor_api::Registry::default();
+    if let Some(dir) = std::env::var_os("RIFE_PROFILE_PLUGIN_DIR") {
+        abner_dylib_plugins::Loader::new(vec![dir.into()], false).load(&mut registry);
+    } else {
+        registry
+            .register(abner_rife_metal::factories().remove(0))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let factory = registry
+        .get("rife.metal")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let t = std::time::Instant::now();
-    let mut s = abner_rife_metal::factories()
-        .remove(0)
+    let mut s = factory
         .create(
             w,
             h,
