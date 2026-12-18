@@ -7,7 +7,9 @@ from pathlib import Path
 from statistics import mean, median
 
 BACKENDS = ("graph", "pruned")
-if "--prep" in sys.argv:
+if "--gather" in sys.argv:
+    BACKENDS = ("graph", "gather28", "gather32", "combined-prep", "combined28", "combined32")
+elif "--prep" in sys.argv:
     BACKENDS = ("graph", "combined", "prep", "combined-prep")
 elif "--resize" in sys.argv:
     BACKENDS += ("resize-first", "combined")
@@ -43,6 +45,14 @@ def compare(root, mode, width, tier, phases, n):
                 # and every backend precedes every other equally often.
                 row = (i + i // 4) % 4
                 order = [(row + offset) % 4 for offset in (0, 1, 3, 2)]
+            if len(BACKENDS) == 6:
+                row = (i + i // 4) % 6
+                order = [(row + offset) % 6 for offset in (0, 1, 5, 2, 4, 3)]
+            if len(BACKENDS) == 3:
+                row = (i + i // 4) % 3
+                order = [(row + offset) % 3 for offset in (0, 1, 2)]
+                if (i // 4) % 2:
+                    order.reverse()
             for j in order:
                 child = children[j]
                 child.stdin.write("\n")
@@ -62,6 +72,12 @@ def compare(root, mode, width, tier, phases, n):
         # Skip prime and three warmups. Command indices exclude accumulations.
         commands = [[sum(map(float, s.split()[1:3])) for s in log if s.startswith("cmd ")]
                     for log in logs]
+        if os.environ.get("RIFE_PROFILE_PREPACKED"):
+            assert all(len(v) == 1 + 16 * (n + 3) for v in commands)
+            for backend, v in zip(BACKENDS, commands):
+                print(backend, "gather", mean(v[-16*n+12::16]),
+                      "prepacked graph", mean(v[-16*n+13::16]), flush=True)
+            return
         assert all(len(v) == 1 + 15 * (n + 3) for v in commands)
         report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
         for stage, index in enumerate((1, 3, 6, 9, 12)):
@@ -72,7 +88,25 @@ def compare(root, mode, width, tier, phases, n):
                          for log in logs])
 
 
+def gather_controls(root):
+    # A separate wait immediately after packing gives the following command
+    # an already prepared tensor. Do not subtract it from integrated timings.
+    for backend in BACKENDS:
+        env = dict(os.environ, RIFE_METAL_BACKEND=backend)
+        for width in ("1920", "3840"):
+            log = subprocess.check_output(
+                [RUNTIME, width, "hq", "1", "4", "bare"],
+                env=dict(env, RIFE_PROFILE_MEMORY="1"), text=True)
+            (root / f"memory-{width}-{backend}").write_text(log)
+            print(width, backend, log.splitlines()[-1], flush=True)
+
+
 def report(case, n, values):
+    if len(values) in (3, 6):
+        for start in range(0, len(values), 3):
+            for a, b in ((start, start+1), (start, start+2), (start+1, start+2)):
+                paired(case, n, values[a], values[b], BACKENDS[a], BACKENDS[b])
+        return
     for j in range(1, len(values)):
         paired(case, n, values[0], values[j], BACKENDS[0], BACKENDS[j])
     if len(values) == 4:
@@ -93,6 +127,26 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
+    os.environ.pop("RIFE_PROFILE_PREPACKED", None)
+    if "--gather" in sys.argv:
+        if "--controls" in sys.argv:
+            gather_controls(root)
+            BACKENDS = ("gather28", "gather32", "combined28", "combined32")
+            os.environ["RIFE_PROFILE_PREPACKED"] = "1"
+            compare(root, "split", 1920, "hq", 1, 32)
+            sys.exit(0)
+        compare(root, "plugin", 1920, "hq", 1, 48)
+        if "--confirm" not in sys.argv:
+            compare(root, "split", 1920, "hq", 1, 24)
+            compare(root, "bare", 1920, "hq", 1, 24)
+            compare(root, "plugin", 1920, "hq", 3, 24)
+            for width in (1920, 3840):
+                for tier in ("balanced", "fast"):
+                    compare(root, "plugin", width, tier, 1, 24)
+            # Three engines at a time to limit peak 4K HQ memory.
+            for BACKENDS in (BACKENDS[:3], BACKENDS[3:]):
+                compare(root, "plugin", 3840, "hq", 1, 24)
+        sys.exit(0)
     if "--confirm" in sys.argv:
         compare(root, "plugin", 1920, "hq", 1, 128)
         if "--prep" in sys.argv:

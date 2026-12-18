@@ -49,6 +49,23 @@ impl Gpu {
         }
         Ok(Self { context, kernels })
     }
+    pub(crate) fn prepare_gather(&mut self, channels: usize) -> Result<()> {
+        ensure!(matches!(channels, 28 | 32), "invalid stage 4 input depth");
+        let source = format!(
+            "#define CHANNELS {channels}\n{}",
+            include_str!("kernels/stage4.metal")
+        );
+        let device = self.context.device();
+        let lib = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None)?;
+        let func = lib
+            .newFunctionWithName(&NSString::from_str("stage4Gather"))
+            .context("missing stage4Gather")?;
+        self.kernels.insert(
+            "stage4Gather",
+            device.newComputePipelineStateWithFunction_error(&func)?,
+        );
+        Ok(())
+    }
     pub fn buffer(&self, bytes: usize, shared: bool) -> Result<Buffer> {
         self.context
             .device()

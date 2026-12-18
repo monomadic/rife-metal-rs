@@ -39,19 +39,33 @@ pub enum Backend {
     Combined,
     Prep,
     CombinedPrep,
+    Gather28,
+    Gather32,
+    Combined28,
+    Combined32,
 }
 impl Backend {
-    pub(crate) fn prunes(self) -> bool {
-        matches!(self, Self::Pruned | Self::Combined | Self::CombinedPrep)
+    pub(crate) fn gather(self) -> Option<usize> {
+        match self {
+            Self::Gather28 | Self::Combined28 => Some(28),
+            Self::Gather32 | Self::Combined32 => Some(32),
+            _ => None,
+        }
     }
-    pub(crate) fn resizes_first(self) -> bool {
+    fn includes_first_three(self) -> bool {
         matches!(
             self,
-            Self::ResizeFirst | Self::Combined | Self::CombinedPrep
+            Self::CombinedPrep | Self::Combined28 | Self::Combined32
         )
     }
+    pub(crate) fn prunes(self) -> bool {
+        self.includes_first_three() || matches!(self, Self::Pruned | Self::Combined)
+    }
+    pub(crate) fn resizes_first(self) -> bool {
+        self.includes_first_three() || matches!(self, Self::ResizeFirst | Self::Combined)
+    }
     fn caches_textures(self) -> bool {
-        matches!(self, Self::Prep | Self::CombinedPrep)
+        self.includes_first_three() || self == Self::Prep
     }
 }
 #[cfg(test)]
@@ -62,7 +76,10 @@ pub struct Engine {
     captures: Option<Vec<Vec<u16>>>,
     #[cfg(test)]
     resize_probes: Vec<[Compiled; 2]>,
+    #[cfg(test)]
+    gather_reference: Option<Compiled>,
     backend: Backend,
+    packed: Option<(Buffer, usize)>,
     gpu: Gpu,
     pool: Pool,
     slots: [Slot; 2],
@@ -118,13 +135,17 @@ impl Engine {
     pub fn new(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
         let backend = match std::env::var("RIFE_METAL_BACKEND").as_deref() {
             Ok("resize-first") => Backend::ResizeFirst,
+            Ok("gather28") => Backend::Gather28,
+            Ok("gather32") => Backend::Gather32,
+            Ok("combined28") => Backend::Combined28,
+            Ok("combined32") => Backend::Combined32,
             Ok("prep") => Backend::Prep,
             Ok("combined-prep") => Backend::CombinedPrep,
             Ok("combined") => Backend::Combined,
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep or combined-prep")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28 or combined32")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -163,7 +184,13 @@ impl Engine {
         );
         let (iw, ih) = ((pw as f32 * scale) as usize, (ph as f32 * scale) as usize);
         let weights = Weights::load(model)?;
-        let gpu = Gpu::new(shader)?;
+        let mut gpu = Gpu::new(shader)?;
+        let packed = if let Some(c) = backend.gather() {
+            gpu.prepare_gather(c)?;
+            Some((gpu.buffer(iw * ih * c * 2, false)?, c))
+        } else {
+            None
+        };
         let head = graph::head(&weights, iw, ih)?;
         let stages = weights
             .header
@@ -255,7 +282,10 @@ impl Engine {
             captures: None,
             #[cfg(test)]
             resize_probes: vec![],
+            #[cfg(test)]
+            gather_reference: None,
             backend,
+            packed,
             gpu,
             pool,
             slots: [s0?, s1?],
@@ -615,7 +645,35 @@ impl Engine {
         let mut feat = 0;
         for (i, stage) in self.stages.iter().enumerate() {
             let out_feat = if i == 0 { 0 } else { 1 - feat };
-            let inputs = if i == 0 {
+            let inputs = if let (4, Some((dst, c))) = (i, &self.packed) {
+                g.dispatch(
+                    &cb,
+                    "stage4Gather",
+                    w,
+                    h,
+                    &[
+                        &p.warped[0],
+                        &p.warped[1],
+                        &p.wf[0],
+                        &p.wf[1],
+                        &p.t,
+                        &p.mask[acc],
+                        &p.feat[feat],
+                        &p.flow[acc],
+                        dst,
+                    ],
+                    &[],
+                    &[(9, bytes(&[w as u32, h as u32]))],
+                )?;
+                #[cfg(feature = "profile")]
+                if crate::gpu::profiling::SPLIT.get()
+                    && std::env::var_os("RIFE_PROFILE_PREPACKED").is_some()
+                {
+                    cb.finish()?;
+                    cb = g.command()?;
+                }
+                vec![data(dst, &[1, h, w, *c])]
+            } else if i == 0 {
                 vec![
                     data(&a.internal, &rgb),
                     data(&b.internal, &rgb),

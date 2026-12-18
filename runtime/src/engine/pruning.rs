@@ -59,8 +59,72 @@ impl Engine {
         })
     }
 
+    // After a phase the last warp and stage 3 state are still available.
+    // Stage 4 writes to the opposite flow, mask and feature slots.
+    fn verify_packed(&self, reference: &Compiled) -> Result<()> {
+        let (packed, c) = self.packed.as_ref().unwrap();
+        let (w, h) = (self.iw, self.ih);
+        let n = w * h;
+        let p = &self.pool;
+        let feed = |b: &Buffer, depth| data(b, &[1, h, w, depth]);
+        let expected = self.gpu.buffer(n * 28 * 2, true)?;
+        let actual = self.gpu.buffer(n * c * 2, true)?;
+        let cb = self.gpu.command()?;
+        reference.encode(
+            &cb,
+            &[
+                feed(&self.slots[self.prev].internal, 3),
+                feed(&self.slots[1 - self.prev].internal, 3),
+                feed(&p.t, 1),
+                feed(&p.warped[0], 3),
+                feed(&p.warped[1], 3),
+                feed(&p.wf[0], 4),
+                feed(&p.wf[1], 4),
+                feed(&p.mask[1], 1),
+                feed(&p.feat[1], 8),
+                feed(&p.flow[1], 4),
+            ],
+            &[feed(&expected, 28)],
+        );
+        unsafe {
+            let enc = cb.cb.commandBuffer().blitCommandEncoder().unwrap();
+            enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                packed,
+                0,
+                &actual,
+                0,
+                n * c * 2,
+            );
+            enc.endEncoding();
+        }
+        cb.finish()?;
+        // Both shared buffers have completed. Compare raw half bits.
+        let (lhs, rhs) = unsafe {
+            (
+                std::slice::from_raw_parts(expected.contents().as_ptr().cast::<u16>(), n * 28),
+                std::slice::from_raw_parts(actual.contents().as_ptr().cast::<u16>(), n * c),
+            )
+        };
+        for (i, (a, b)) in lhs
+            .as_chunks::<28>()
+            .0
+            .iter()
+            .zip(rhs.chunks_exact(*c))
+            .enumerate()
+        {
+            ensure!(
+                a == &b[..28] && b[28..].iter().all(|&x| x == 0),
+                "gather {c} mismatch at pixel {i}"
+            );
+        }
+        Ok(())
+    }
+
     // Capture once the real phase has completed, before scratch is reused.
     pub(super) fn read_final_stage(&self) -> Result<Vec<u16>> {
+        if let Some(reference) = &self.gather_reference {
+            self.verify_packed(reference)?;
+        }
         let cb = self.gpu.command()?;
         let n = self.iw * self.ih;
         let dst = self.gpu.buffer(n * 10, true)?;
@@ -202,6 +266,9 @@ fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
             let open = |backend| Engine::new_with_backend(w, h, tier, &model, &shader, backend);
             let mut a = open(Backend::Graph)?;
             let mut b = open(candidate)?;
+            if candidate.gather().is_some() {
+                b.gather_reference = Some(graph::gather_reference(b.iw, b.ih)?);
+            }
             if probe {
                 let weights = Weights::load(&model)?;
                 for i in 0..4 {
@@ -330,4 +397,25 @@ fn prep_stream_lifecycle() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn packed_gather28() -> Result<()> {
+    cached_parity(Backend::Gather28, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn packed_gather32() -> Result<()> {
+    cached_parity(Backend::Gather32, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn packed_combined28() -> Result<()> {
+    cached_parity(Backend::Combined28, false)
+}
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn packed_combined32() -> Result<()> {
+    cached_parity(Backend::Combined32, false)
 }

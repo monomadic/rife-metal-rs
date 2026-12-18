@@ -8,3 +8,6 @@ they are not checked into this repository. See runtime/LICENSE for the license.
 
 Shared Metal infrastructure is provided by topaz-rs/crates/metal-bridge
 (Apache-2.0). No proprietary Topaz models or native application code are used.
+
+The stage 4 input gather in src/kernels/stage4.metal is original to this
+repository and is compiled from source by the optional gather backends.

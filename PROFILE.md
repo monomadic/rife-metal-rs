@@ -590,3 +590,146 @@ done
 python3 runtime/examples/compare-pruning.py /tmp/rife-task3 --prep
 python3 runtime/examples/compare-pruning.py /tmp/rife-task3-repeat-run --prep --confirm
 ```
+
+## Task 6a · Stage 4 input packing
+
+Measured 2026-12-19 on the Task 0 M4 Pro with the same resources, AC
+power and desktop activity. No thermal warning was reported. The default
+remains `graph`. No warp or earlier stage was changed for this experiment.
+
+The new [Metal kernel](runtime/src/kernels/stage4.metal) copies raw f16
+bits from eight buffers into one NHWC input. The order is RGB A/B,
+warped features A/B, timestep, mask, eight previous features and flow.
+The 32-channel variant writes four additional positive zeros per pixel.
+Its first convolution uses [3, 3, 32, 16] HWIO weights. Each of nine
+spatial taps gets four zero input rows, leaving the bias untouched.
+Only a selected gather backend compiles the shader at open and allocates
+one reusable private scratch buffer.
+
+| Base | 28 channels | 32 channels |
+|---|---|---|
+| `graph` | `gather28` | `gather32` |
+| `combined-prep` (Tasks 1–3) | `combined28` | `combined32` |
+
+### Integrated timing
+
+The Task 2 driver runs one warmed release process per backend. Evaluation
+is serial, with balanced order across identical cached source pairs.
+Each fixture visits each position equally often. The 4K HQ cases use
+two separate three-process groups to limit memory. Compare each gather
+with its own base there. Other rows interleave all six processes.
+The first frame primes the cache, followed by three warmup pairs. The
+fixture is the Task 0 synthetic RGB16 loop. The plugin measurements time
+`Session::process` with callbacks, excluding decoder, encoder and driver
+waits. The bare runtime uses `Pair::batch`. Split measures just stage 4
+in the synchronised pipeline. **All gather times here include packing.**
+
+Mean milliseconds per pair. The last number in each case is phase count.
+The percentage pairs are throughput gains for 28 / 32 channels relative
+to the corresponding base, computed from unrounded means.
+
+| Case | Pairs | Graph | 28 | 32 | Tasks 1–3 | +28 | +32 | Alone | Added to 1–3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 24 | 83.280 | 75.243 | 74.520 | 51.927 | 44.048 | 43.090 | +10.68% / +11.76% | +17.89% / +20.51% |
+| plugin-1920-balanced-1 | 24 | 22.437 | 21.181 | 20.773 | 16.905 | 15.429 | 15.347 | +5.93% / +8.01% | +9.57% / +10.15% |
+| plugin-1920-fast-1 | 24 | 10.522 | 10.515 | 10.409 | 9.706 | 9.611 | 9.383 | +0.07% / +1.09% | +0.99% / +3.44% |
+| plugin-1920-hq-1 | 48 | 79.734 | 72.073 | 71.139 | 49.966 | 42.411 | 41.646 | +10.63% / +12.08% | +17.82% / +19.98% |
+| plugin-1920-hq-3 | 24 | 233.047 | 210.979 | 207.583 | 143.292 | 120.007 | 118.542 | +10.46% / +12.27% | +19.40% / +20.88% |
+| plugin-3840-balanced-1 | 24 | 89.123 | 81.636 | 80.625 | 58.878 | 51.105 | 50.388 | +9.17% / +10.54% | +15.21% / +16.85% |
+| plugin-3840-fast-1 | 24 | 32.360 | 30.430 | 30.656 | 26.784 | 24.910 | 24.731 | +6.34% / +5.56% | +7.52% / +8.30% |
+| plugin-3840-hq-1 | 24 | 322.659 | 290.326 | 289.008 | 202.642 | 170.089 | 165.967 | +11.14% / +11.64% | +19.14% / +22.10% |
+| split-1920-hq-1 | 24 | 20.851 | 13.396 | 12.754 | 17.164 | 9.383 | 8.630 | +55.65% / +63.49% | +82.94% / +98.90% |
+
+At 1080p HQ both gathers beat their matching base on all 48 one-phase
+pairs. Alone, 28 saved 7.661 ms and 32 saved 8.595 ms. With Tasks 1–3,
+the respective savings were 7.555 and 8.320 ms. Against Graph, the
+combined variants reached 1.880× and 1.915× throughput. The faster
+configuration generated 24.01 frames/s, still 8.35 ms per pair over
+the 33.3 ms target before decode and export.
+
+At 4K HQ both combined variants beat the Tasks 1–3 base on all 24 pairs.
+The 32-channel version beat 28 on 21/24 combined pairs but only 12/24
+standalone pairs. At 1080p fast the 28-channel standalone difference was
+only 0.007 ms. Results on the smaller tiers warrant separate decisions.
+
+### 1080p HQ confirmation
+
+An independent repeat, 48 pairs per variant, ran under different desktop
+load. Graph took 86.652 ms and the gathers alone took 78.783 and 77.612 ms
+(+9.99% and +11.65%). Tasks 1–3 took 55.968 ms and the combined variants
+took 47.664 and 46.749 ms (+17.42% and +19.72%). Combined 32 beat combined
+28 on 43/48 pairs in the original run and 41/48 in the repeat. Their
+paired median differences were 0.880 and 1.085 ms. All samples are included.
+
+### Diagnostic controls
+
+An extra command-buffer wait after the gather makes the next command
+start from a prepacked input. These section times include submission and
+synchronisation. The first sequential controls ran under changing load.
+The mean graph times for standalone 28 and 32 were 12.86 and 11.18 ms,
+but for combined 28 and 32 they were 16.87 and 15.52 ms. Even stage 3
+in those combined trials averaged 19.09 and 20.75 ms versus about 10 ms
+in the integrated comparison. The interleaved repeat below addresses
+the ordering issue. Neither control replaces the integrated measurements.
+
+Interleaved control means in ms (32 one-phase pairs per candidate, 1080p HQ).
+Allocation columns are sampled Metal peaks in MiB in separate runs at
+each HQ size using the Task 0 memory sampler. They can miss transient
+allocations and include the model and graph workspaces.
+
+| Backend | Pack | Prepacked graph | 1080p MiB | 4K MiB |
+|---|---:|---:|---:|---:|
+| graph | — | — | 832.2 | 3222.7 |
+| gather28 | 1.472 | 11.689 | 831.8 | 3221.0 |
+| gather32 | 1.496 | 10.779 | 847.8 | 3284.7 |
+| combined-prep | — | — | 792.2 | 3126.5 |
+| combined28 | 1.473 | 7.703 | 695.8 | 2740.7 |
+| combined32 | 1.496 | 6.779 | 711.7 | 2804.5 |
+
+The 32-channel pack took about 0.02 ms longer, while the graph after it
+was about 0.92 ms faster with Tasks 1–3. This isolates the advantage to
+the changed graph input and convolution shape without identifying the
+specific MPSGraph kernel. The 32-channel buffer costs an extra 15.94 MiB
+at 1080p HQ and 63.75 MiB at 4K HQ over 28. Sampled peak allocation for
+combined 32 stayed below Tasks 1–3 alone at both sizes. Prefer combined
+32 for further HQ measurements on this machine. Keep 28 as the narrower
+alternative and Graph as the default.
+
+### Exactness
+
+Each of the four variants ran the full cached parity grid against Graph
+(128×64, padded 130×66, 1080p and 4K, all tiers, three consecutive pairs,
+phases 0.2, 0.5 and 0.8). After each phase, the test reads the actual
+private packing buffer and separately executes the original stage 4
+concatenations on the same live sources. Stage 3's accumulated state
+remains in the opposite slots after stage 4. Readbacks and the reference
+executable are test-only.
+
+Per candidate, all 3,491,905,536 non-padding f16 input values matched,
+as did 623,554,560 raw stage 4 flow and mask values and 1,121,555,376
+BGRA bytes in 108 frames. Both 32-channel variants additionally matched
+the expected positive-zero bit pattern in all 498,843,648 padding values
+per variant. Exactness applies to the tested fixtures and device. Changed
+convolution dimensions could select other arithmetic on another GPU or OS.
+
+All four candidates passed the independent full-size Swift oracle
+(108 RGB16 outputs each), legacy stream-history test and all 19 plugin
+unit tests per backend.
+
+### Reproduce Task 6a
+
+Rebuild both release examples using the Task 0 commands. Use fresh output
+directories and point `RIFE_SWIFT_REFERENCE` at the preserved Swift bundles
+and library. Run correctness tests and benchmarks separately.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib packed_ -- --ignored --nocapture --test-threads=1
+for backend in gather28 gather32 combined28 combined32; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-stage4 --gather
+python3 runtime/examples/compare-pruning.py /tmp/rife-stage4-repeat --gather --confirm
+python3 runtime/examples/compare-pruning.py /tmp/rife-stage4-controls --gather --controls
+```

@@ -144,6 +144,12 @@ change alone, or `RIFE_METAL_BACKEND=combined` to also prune stage 4.
 reuse. Select `RIFE_METAL_BACKEND=prep` for Task 3 by itself or
 `RIFE_METAL_BACKEND=combined-prep` for Tasks 1–3 together.
 
+[Task 6a results](PROFILE.md#task-6a--stage-4-input-packing) compare the
+stage 4 input gathers. For the gather alone, set `RIFE_METAL_BACKEND` to
+`gather28` or `gather32`. Use `combined28` or `combined32` to include Tasks
+1–3. These paths compile the bundled Metal source at engine creation. The
+default `graph` path does not compile it or allocate the packing buffer.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner

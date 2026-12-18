@@ -8,6 +8,7 @@ use objc2_metal_performance_shaders_graph::*;
 pub type T = Retained<MPSGraphTensor>;
 pub struct Builder {
     prune_final: bool,
+    pad_input: bool,
     pub g: Retained<MPSGraph>,
 }
 impl Default for Builder {
@@ -20,6 +21,7 @@ impl Builder {
         Self {
             g: unsafe { MPSGraph::new() },
             prune_final: false,
+            pad_input: false,
         }
     }
     pub fn input(&self, shape: &[usize]) -> T {
@@ -38,6 +40,20 @@ impl Builder {
         // has validated RIFE 4.26 shapes before any graph is built.
         let compact;
         let (shape, bytes): (&[usize], &[u8]) = match (self.prune_final, name) {
+            (_, "block4.conv0.0.0.weight") if self.pad_input => {
+                // HWIO: append four zero input rows at every spatial tap.
+                anyhow::ensure!(
+                    shape == [3, 3, 28, 16],
+                    "unexpected {name} shape: {shape:?}"
+                );
+                compact = bytes
+                    .as_chunks::<{ 28 * 16 * 2 }>()
+                    .0
+                    .iter()
+                    .flat_map(|tap| tap.iter().copied().chain([0; 4 * 16 * 2]))
+                    .collect::<Vec<_>>();
+                (&[3, 3, 32, 16], &compact)
+            }
             (true, "block4.lastconv.0.weight") => {
                 anyhow::ensure!(
                     shape == [4, 4, 52, 32],
@@ -332,7 +348,13 @@ pub(crate) fn build_stage(
 ) -> Result<Compiled> {
     let mut g = Builder::new();
     g.prune_final = backend.prunes() && i == 4;
-    let (inputs, x) = stage_input(&g, iw, ih, i, scale, backend.resizes_first());
+    let (inputs, x) = if let (4, Some(c)) = (i, backend.gather()) {
+        g.pad_input = c == 32;
+        let x = g.input(&[1, ih, iw, c]);
+        (vec![x.clone()], x)
+    } else {
+        stage_input(&g, iw, ih, i, scale, backend.resizes_first())
+    };
     let outputs = g.block_from_input(w, x, i, scale)?;
     g.compile(inputs, outputs)
 }
@@ -396,6 +418,12 @@ fn stage_input(
         )
     };
     (inputs, g.append_flow(x, flow.as_deref(), scale))
+}
+#[cfg(test)]
+pub(crate) fn gather_reference(iw: usize, ih: usize) -> Result<Compiled> {
+    let g = Builder::new();
+    let (inputs, x) = stage_input(&g, iw, ih, 4, 1, false);
+    g.compile(inputs, vec![x])
 }
 // Separate diagnostic executable. Exposing the intermediate may change
 // compilation, so the production executables are also tested end to end.
