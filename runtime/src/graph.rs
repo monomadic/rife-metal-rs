@@ -9,6 +9,7 @@ pub type T = Retained<MPSGraphTensor>;
 pub struct Builder {
     prune_final: bool,
     pad_input: bool,
+    stage_output: bool,
     pub g: Retained<MPSGraph>,
 }
 impl Default for Builder {
@@ -22,6 +23,7 @@ impl Builder {
             g: unsafe { MPSGraph::new() },
             prune_final: false,
             pad_input: false,
+            stage_output: false,
         }
     }
     pub fn input(&self, shape: &[usize]) -> T {
@@ -249,10 +251,11 @@ impl Builder {
             let beta = self.constant(w, &format!("{p}.convblock.{j}.beta"))?;
             x = self.leaky(&self.add(&self.mul(&y, &beta), &x));
         }
-        let mut x = self.shuffle(
-            self.conv(&x, w, &format!("{p}.lastconv.0"), 2, true)?
-                .as_ref(),
-        );
+        let last = self.conv(&x, w, &format!("{p}.lastconv.0"), 2, true)?;
+        if self.stage_output {
+            return Ok(vec![last]);
+        }
+        let mut x = self.shuffle(&last);
         if scale != 1 {
             x = self.resize(&x, scale as f64);
         }
@@ -354,6 +357,7 @@ pub(crate) fn build_stage(
     backend: Backend,
 ) -> Result<Compiled> {
     let mut g = Builder::new();
+    g.stage_output = backend.stage_output();
     g.prune_final = backend.prunes() && i == 4;
     let depth = if i == 4 {
         backend.gather()

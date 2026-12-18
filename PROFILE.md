@@ -1091,3 +1091,141 @@ done
 python3 runtime/examples/compare-pruning.py /tmp/rife-task6b-grid --early
 python3 runtime/examples/compare-pruning.py /tmp/rife-task6b-combined --early --combined-only
 ```
+
+## Task 7 — Output fusion
+
+All changes are opt-in. The default remains Graph. Each variant can run
+on Graph or on the Task 6b baseline (`combined-early-padded`, labelled
+6b in the tables). Use the `combined-` prefix for the latter.
+
+- `stage-output` exposes the half output of the existing MPSGraph
+  transposed convolution, 52 channels or 20 for pruned stage 4. One
+  Metal dispatch per stage indexes the four shuffle phases, upsamples
+  at pixel centres, scales flow, slices and accumulates flow and mask.
+  Stage 0 writes directly. Only stages 0–3 write recurrent features.
+  Two startup probes select the flow and mask addition rounding for each
+  shape, including round-to-nearest with ties away from zero. The backend
+  reports an error if neither supported rounding rule matches.
+- `final-warp` reads the final accumulated state, interpolates it at
+  lower tiers, samples both full-size textures, applies sigmoid and
+  blends into the output texture. This replaces four dispatches with
+  one and omits two RG16Float textures and two RGB half buffers.
+- `output` combines those two changes. The last convolution scratch is
+  reused between stages. Its largest payload is 26 bytes per internal
+  pixel on Graph and 10 on 6b. The final warp removes 20 bytes per padded
+  full-size pixel. These are buffer and texture payloads, not measured
+  peak allocations. Graph workspaces may change.
+- `prep-fusion` is a separate lower-tier experiment combining full-size
+  BGRA conversion with downsampled RGB preparation. It retains the
+  existing HQ path and is excluded from `output`.
+
+### Measurement boundaries
+
+M4 Pro, release plugin, active desktop. Alternate warm engines using
+balanced call order with identical input checks. Exclude the first four
+calls (prime and warmup), startup, decode and encode. Times are means
+in ms per plugin call. The last number of a case is its phase count.
+A three-phase call generates three frames. Percentages are throughput
+gains relative to the base in the same row. The two bases were measured
+in separate groups for the breakdown. Use the matched comparison for
+cross-base speedups. Machine load varied substantially.
+
+For HQ, the first experiment is stage output alone. For Balanced and
+Fast it is the separate prep experiment. Final is the final warp alone.
+Both always means stage output plus final warp.
+
+| Case | Base | Pairs | Base ms | Stage (HQ) or prep | Final | Both |
+|---|---|---:|---:|---:|---:|---:|
+| 1920-balanced-1 | Graph | 32 | 24.346 | 24.448 (-0.42%) | 23.503 (+3.58%) | 22.547 (+7.98%) |
+| 1920-fast-1 | Graph | 32 | 12.096 | 11.908 (+1.58%) | 11.372 (+6.37%) | 11.287 (+7.17%) |
+| 1920-hq-1 | Graph | 48 | 97.354 | 89.849 (+8.35%) | 97.022 (+0.34%) | 89.475 (+8.81%) |
+| 1920-hq-3 | Graph | 16 | 366.081 | 321.583 (+13.84%) | 367.652 (-0.43%) | 326.295 (+12.19%) |
+| 3840-balanced-1 | Graph | 32 | 101.810 | 102.048 (-0.23%) | 100.662 (+1.14%) | 93.128 (+9.32%) |
+| 3840-fast-1 | Graph | 32 | 33.957 | 34.145 (-0.55%) | 32.214 (+5.41%) | 31.331 (+8.38%) |
+| 3840-hq-1 | Graph | 16 | 448.383 | 399.508 (+12.23%) | 451.647 (-0.72%) | 406.985 (+10.17%) |
+| 1920-balanced-1 | 6b | 32 | 15.268 | 15.976 (-4.43%) | 14.788 (+3.24%) | 13.166 (+15.96%) |
+| 1920-fast-1 | 6b | 32 | 10.111 | 10.068 (+0.43%) | 8.825 (+14.57%) | 8.964 (+12.79%) |
+| 1920-hq-1 | 6b | 48 | 45.112 | 37.974 (+18.80%) | 44.572 (+1.21%) | 37.425 (+20.54%) |
+| 1920-hq-3 | 6b | 16 | 125.161 | 103.730 (+20.66%) | 122.697 (+2.01%) | 102.725 (+21.84%) |
+| 3840-balanced-1 | 6b | 32 | 53.322 | 53.398 (-0.14%) | 51.866 (+2.81%) | 45.245 (+17.85%) |
+| 3840-fast-1 | 6b | 32 | 24.640 | 24.409 (+0.95%) | 22.892 (+7.63%) | 20.681 (+19.14%) |
+| 3840-hq-1 | 6b | 16 | 172.724 | 144.607 (+19.44%) | 170.580 (+1.26%) | 143.558 (+20.32%) |
+| 1920-hq-1 repeat | 6b | 96 | 44.548 | 37.907 (+17.52%) | 44.286 (+0.59%) | 37.462 (+18.92%) |
+
+HQ paired savings and nearest-rank P95 times in ms for both output changes.
+
+| Case | Base | Median saving | Wins | Base P95 | Both P95 |
+|---|---|---:|---:|---:|---:|
+| 1920-hq-1 | Graph | 7.601 | 48/48 | 105.552 | 101.388 |
+| 3840-hq-1 | Graph | 35.513 | 16/16 | 547.154 | 501.362 |
+| 1920-hq-1 | 6b | 7.407 | 48/48 | 48.817 | 40.166 |
+| 3840-hq-1 | 6b | 28.584 | 16/16 | 184.193 | 149.782 |
+| 1920-hq-1 repeat | 6b | 7.299 | 94/96 | 49.733 | 43.032 |
+
+In the 96-pair repeat, combined-output beat combined-stage-output in
+65/96 calls with a 0.398 ms median saving. In a separate 16-pair split
+diagnostic on 6b, the five graphs plus accumulation fell from 34.136 to
+27.240 ms with stage-output. The final warp section alone fell from
+1.016 to 0.627 ms with final-warp. These sums include extra command
+buffer waits and exclude startup probes. The original diagnostic harness
+expected no HQ rounding probes and stopped on a command count assertion.
+After accounting for the two probes the full benchmark was rerun.
+The first completed Graph comparison before that stop was 81.631 to
+75.043 ms (+8.78%). Retain separate prep as an experiment only. The
+lower-tier results show no consistent win from it.
+
+### Matched 1080p HQ comparison
+
+A final run interleaved all four main configurations for 48 one-phase
+plugin calls each. Gains use the matching base within this run.
+
+| Backend | Mean ms | P95 ms | Throughput gain |
+|---|---:|---:|---:|
+| graph | 80.739 | 85.848 | — |
+| output | 74.335 | 77.976 | +8.61% vs Graph |
+| combined-early-padded | 35.903 | 38.064 | — |
+| combined-output | 30.238 | 31.775 | +18.74% vs 6b |
+
+Both output paths won 48/48 pairs over their respective bases. The
+combined path delivered 2.67× Graph throughput and met 33.3 ms in
+47/48 calls (maximum 36.372 ms). The 96-pair repeat in the breakdown
+above had a 37.462 ms mean under higher load. The improvement reproduced,
+but meeting the frame budget depends on load. This is not a sustained
+30→60 playback or export measurement. Prefer combined-output for HQ.
+
+### Accuracy
+
+Each of the eight variants matched Graph bit for bit on 623,554,560 raw
+stage 4 flow and mask half values and 1,121,555,376 BGRA bytes. The
+cached grid includes 128×64, padded 130×66, 1080p and 4K, three tiers,
+three consecutive pairs and phases 0.2, 0.5 and 0.8. The test shader
+additionally writes the stage 4 deltas for readback. The release path
+without those writes passed all 108 RGB16 comparisons per backend with
+the independent Swift oracle, legacy history and all 19 plugin tests.
+
+Each variant matched all 60 predicted midpoints per tier on the Task 4
+clip (121 frames, 30 fps, scaled from 720×720 and padded to 1920×1080).
+These comparisons establish preservation for the tested device and
+fixtures. The original native 1080p handheld and broader multi-clip
+quality suite remain unverified.
+
+### Reproduce Task 7
+
+Build the two release examples as in Task 0. Set `RIFE_SWIFT_REFERENCE`
+as in Task 6a. Use fresh output directories and keep timing runs separate
+from correctness checks. The example uses the square clip from Task 4.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib task7_ -- --ignored --nocapture --test-threads=1
+for backend in stage-output final-warp output prep-fusion combined-stage-output combined-final-warp combined-output combined-prep-fusion; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+for tier in hq balanced fast; do
+  ffmpeg -loglevel error -i "$CLIP" -frames:v 121 -vf 'scale=1080:1080,pad=1920:1080:420:0' -pix_fmt bgra -f rawvideo - | RIFE_VIDEO_TIER=$tier cargo test --release --locked -p rife-runtime --lib output_video_midpoints -- --ignored --nocapture
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task7-results --output
+python3 runtime/examples/compare-pruning.py /tmp/rife-task7-repeat --output --confirm
+python3 runtime/examples/compare-pruning.py /tmp/rife-task7-matched --output --matched
+```

@@ -21,3 +21,9 @@ neighbours per output pixel and averages their warped values for Task 5.
 
 src/kernels/early.metal is an original runtime-compiled gather for stages
 0–3. It uses the model's centred resize and packed channel order.
+
+src/kernels/output.metal adapts the upstream BackwardWarp.metal half-add
+helper to fused stage output processing. src/kernels/final.metal combines
+the upstream flow, warp and blend operations. src/kernels/prep.metal
+combines BGRA conversion and downsampling. All three are compiled
+from source only for the corresponding opt-in backends.

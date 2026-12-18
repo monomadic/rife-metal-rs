@@ -57,6 +57,20 @@ impl Gpu {
         );
         self.compile_kernel("stage4Gather", &source)
     }
+    pub(crate) fn prepare_output(&mut self) -> Result<()> {
+        let source = format!(
+            "#define CAPTURE {}\n{}",
+            u8::from(cfg!(test)),
+            include_str!("kernels/output.metal")
+        );
+        self.compile_kernel("stageOutput", &source)
+    }
+    pub(crate) fn prepare_final(&mut self) -> Result<()> {
+        self.compile_kernel("finalWarp", include_str!("kernels/final.metal"))
+    }
+    pub(crate) fn prepare_prep(&mut self) -> Result<()> {
+        self.compile_kernel("prepPair", include_str!("kernels/prep.metal"))
+    }
     pub(crate) fn prepare_early(&mut self, reduced: bool) -> Result<()> {
         let source = format!(
             "#define REDUCED {}\n{}",

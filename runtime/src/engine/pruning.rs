@@ -608,31 +608,59 @@ fn fused_border_samples() -> Result<()> {
 #[test]
 #[ignore = "requires Metal, RIFE resources and a BGRA stream on stdin"]
 fn fused_video_midpoints() -> Result<()> {
+    compare_midpoints(
+        "hq",
+        &[
+            Backend::Graph,
+            Backend::WarpSide,
+            Backend::WarpBoth,
+            Backend::Combined32,
+            Backend::Combined32Side,
+            Backend::Combined32Both,
+            Backend::Down84,
+            Backend::Down842,
+            Backend::Combined84,
+            Backend::Combined842,
+            Backend::Early,
+            Backend::EarlyPadded,
+            Backend::CombinedEarly,
+            Backend::CombinedEarlyPadded,
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires Metal, RIFE resources and a BGRA stream on stdin"]
+fn output_video_midpoints() -> Result<()> {
+    let tier = std::env::var("RIFE_VIDEO_TIER").unwrap_or_else(|_| "hq".into());
+    compare_midpoints(
+        &tier,
+        &[
+            Backend::Graph,
+            Backend::CombinedEarlyPadded,
+            Backend::StageOutput,
+            Backend::FinalWarp,
+            Backend::Output,
+            Backend::PrepFusion,
+            Backend::CombinedStageOutput,
+            Backend::CombinedFinalWarp,
+            Backend::CombinedOutput,
+            Backend::CombinedPrepFusion,
+        ],
+    )
+}
+fn compare_midpoints(tier: &str, backends: &[Backend]) -> Result<()> {
     use std::io::Read;
     let (model, shader) = abi::resources()?;
     let (w, h) = (1920, 1080);
     let mut input = std::io::stdin().lock();
     let mut pixels = vec![0; w * h * 4];
     let mut frames = 0usize;
-    let mut engines = [
-        Backend::Graph,
-        Backend::WarpSide,
-        Backend::WarpBoth,
-        Backend::Combined32,
-        Backend::Combined32Side,
-        Backend::Combined32Both,
-        Backend::Down84,
-        Backend::Down842,
-        Backend::Combined84,
-        Backend::Combined842,
-        Backend::Early,
-        Backend::EarlyPadded,
-        Backend::CombinedEarly,
-        Backend::CombinedEarlyPadded,
-    ]
-    .into_iter()
-    .map(|backend| Engine::new_with_backend(w, h, "hq", &model, &shader, backend))
-    .collect::<Result<Vec<_>>>()?;
+    let mut engines = backends
+        .iter()
+        .copied()
+        .map(|backend| Engine::new_with_backend(w, h, tier, &model, &shader, backend))
+        .collect::<Result<Vec<_>>>()?;
     while input.read(&mut pixels[..1])? != 0 {
         input.read_exact(&mut pixels[1..])?;
         frames += 1;
@@ -702,4 +730,52 @@ fn early_combined_native_width() -> Result<()> {
 #[ignore = "requires Metal and RIFE resources"]
 fn early_combined_padded() -> Result<()> {
     cached_parity(Backend::CombinedEarlyPadded, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_stage_output() -> Result<()> {
+    cached_parity(Backend::StageOutput, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_final_warp() -> Result<()> {
+    cached_parity(Backend::FinalWarp, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_output() -> Result<()> {
+    cached_parity(Backend::Output, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_prep_fusion() -> Result<()> {
+    cached_parity(Backend::PrepFusion, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_combined_stage_output() -> Result<()> {
+    cached_parity(Backend::CombinedStageOutput, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_combined_final_warp() -> Result<()> {
+    cached_parity(Backend::CombinedFinalWarp, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_combined_output() -> Result<()> {
+    cached_parity(Backend::CombinedOutput, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn task7_combined_prep_fusion() -> Result<()> {
+    cached_parity(Backend::CombinedPrepFusion, false)
 }

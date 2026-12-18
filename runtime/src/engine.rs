@@ -20,12 +20,15 @@ struct Pool {
     raw_mask: Buffer,
     warped: [Buffer; 2],
     wf: [Buffer; 2],
-    fullwarp: [Buffer; 2],
+    final_scratch: Option<FinalScratch>,
     t: Buffer,
     src_full: [Texture; 2],
     src_int: [Texture; 2],
     feature: [Texture; 2],
     warp: Warp,
+}
+struct FinalScratch {
+    fullwarp: [Buffer; 2],
     final_flow: [Texture; 2],
 }
 enum Warp {
@@ -62,13 +65,47 @@ pub enum Backend {
     EarlyPadded,
     CombinedEarly,
     CombinedEarlyPadded,
+    StageOutput,
+    FinalWarp,
+    Output,
+    PrepFusion,
+    CombinedStageOutput,
+    CombinedFinalWarp,
+    CombinedOutput,
+    CombinedPrepFusion,
 }
 impl Backend {
+    fn base(self) -> Self {
+        match self {
+            Self::CombinedStageOutput
+            | Self::CombinedFinalWarp
+            | Self::CombinedOutput
+            | Self::CombinedPrepFusion => Self::CombinedEarlyPadded,
+            Self::StageOutput | Self::FinalWarp | Self::Output | Self::PrepFusion => Self::Graph,
+            _ => self,
+        }
+    }
+    pub(crate) fn stage_output(self) -> bool {
+        matches!(
+            self,
+            Self::StageOutput | Self::CombinedStageOutput | Self::Output | Self::CombinedOutput
+        )
+    }
+    fn final_warp(self) -> bool {
+        matches!(
+            self,
+            Self::FinalWarp | Self::CombinedFinalWarp | Self::Output | Self::CombinedOutput
+        )
+    }
+    fn fused_prep(self) -> bool {
+        matches!(self, Self::PrepFusion | Self::CombinedPrepFusion)
+    }
+
     pub(crate) fn early(self, i: usize) -> Option<usize> {
         if i >= 4 {
             return None;
         }
-        match self {
+        match self.base() {
             Self::Early | Self::CombinedEarly => Some(if i == 0 { 15 } else { 28 }),
             Self::EarlyPadded | Self::CombinedEarlyPadded => Some(if i == 0 { 15 } else { 32 }),
             _ => None,
@@ -76,7 +113,7 @@ impl Backend {
     }
     // The loader validates the exact 16, 8, 4, 2, 1 scale schedule.
     pub(crate) fn warp_scale(self, stage: usize) -> usize {
-        match self {
+        match self.base() {
             Self::Down84 | Self::Combined84 if matches!(stage, 1 | 2) => 16 >> stage,
             Self::Down842 | Self::Combined842 | Self::CombinedEarly | Self::CombinedEarlyPadded
                 if matches!(stage, 1..=3) =>
@@ -87,7 +124,7 @@ impl Backend {
         }
     }
     pub(crate) fn gather(self) -> Option<usize> {
-        match self {
+        match self.base() {
             Self::Gather28 | Self::Combined28 => Some(28),
             Self::Gather32
             | Self::Combined32
@@ -102,7 +139,7 @@ impl Backend {
     }
     fn includes_first_three(self) -> bool {
         matches!(
-            self,
+            self.base(),
             Self::CombinedPrep
                 | Self::Combined28
                 | Self::Combined32
@@ -137,6 +174,7 @@ pub struct Engine {
     #[cfg(test)]
     early_references: Vec<Compiled>,
     backend: Backend,
+    lastconv: Option<Buffer>,
     early_buffer: Option<Buffer>,
     packed: Option<(Buffer, usize)>,
     gpu: Gpu,
@@ -201,6 +239,14 @@ impl Engine {
             Ok("warp-side") => Backend::WarpSide,
             Ok("combined32-both") => Backend::Combined32Both,
             Ok("combined32-side") => Backend::Combined32Side,
+            Ok("stage-output") => Backend::StageOutput,
+            Ok("final-warp") => Backend::FinalWarp,
+            Ok("output") => Backend::Output,
+            Ok("prep-fusion") => Backend::PrepFusion,
+            Ok("combined-stage-output") => Backend::CombinedStageOutput,
+            Ok("combined-final-warp") => Backend::CombinedFinalWarp,
+            Ok("combined-output") => Backend::CombinedOutput,
+            Ok("combined-prep-fusion") => Backend::CombinedPrepFusion,
             Ok("early") => Backend::Early,
             Ok("early-padded") => Backend::EarlyPadded,
             Ok("combined-early") => Backend::CombinedEarly,
@@ -216,7 +262,7 @@ impl Engine {
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84, combined32-down842, early, early-padded, combined-early or combined-early-padded")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both, combined32-side, down84, down842, combined32-down84, combined32-down842, early, early-padded, combined-early, combined-early-padded, stage-output, final-warp, output, prep-fusion, combined-stage-output, combined-final-warp, combined-output, combined-prep-fusion")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -256,7 +302,19 @@ impl Engine {
         let (iw, ih) = ((pw as f32 * scale) as usize, (ph as f32 * scale) as usize);
         let weights = Weights::load(model)?;
         let mut gpu = Gpu::new(shader)?;
-        let fused = match backend {
+        let lastconv = if backend.stage_output() {
+            gpu.prepare_output()?;
+            Some(gpu.buffer(iw * ih * if backend.prunes() { 5 } else { 13 } * 2, false)?)
+        } else {
+            None
+        };
+        if backend.final_warp() {
+            gpu.prepare_final()?;
+        }
+        if backend.fused_prep() && scale != 1.0 {
+            gpu.prepare_prep()?;
+        }
+        let fused = match backend.base() {
             Backend::WarpBoth
             | Backend::Combined32Both
             | Backend::Combined84
@@ -337,7 +395,7 @@ impl Engine {
             raw_mask: ib(1)?,
             warped: [ib(3)?, ib(3)?],
             wf: [ib(4)?, ib(4)?],
-            fullwarp: [fb()?, fb()?],
+
             t: gpu.buffer(iw * ih * 2, true)?,
             src_full,
             src_int,
@@ -363,10 +421,17 @@ impl Engine {
                     ],
                 },
             },
-            final_flow: [
-                ft(MTLPixelFormat::RG16Float)?,
-                ft(MTLPixelFormat::RG16Float)?,
-            ],
+            final_scratch: if backend.final_warp() {
+                None
+            } else {
+                Some(FinalScratch {
+                    fullwarp: [fb()?, fb()?],
+                    final_flow: [
+                        ft(MTLPixelFormat::RG16Float)?,
+                        ft(MTLPixelFormat::RG16Float)?,
+                    ],
+                })
+            },
         };
         let cache = TextureCache::new(&gpu)?;
         let padded_input = if (w, h) != (pw, ph) {
@@ -374,14 +439,19 @@ impl Engine {
         } else {
             None
         };
-        let rounding = if scale <= 0.5 {
+        let rounding = if scale <= 0.5 || backend.stage_output() {
             Self::probe_add(&gpu, &add_flow, iw, ih, 4)?
                 .zip(Self::probe_add(&gpu, &add_mask, iw, ih, 1)?)
                 .map(|(a, b)| [a, b])
         } else {
             None
         };
+        ensure!(
+            !backend.stage_output() || rounding.is_some(),
+            "unsupported accumulation rounding"
+        );
         Ok(Self {
+            lastconv,
             #[cfg(test)]
             captures: None,
             #[cfg(test)]
@@ -526,28 +596,40 @@ impl Engine {
         let s = &self.slots[slot];
         let g = &self.gpu;
         let p = &self.pool;
-        g.dispatch(
-            cb,
-            "rifeBGRAToRGB",
-            self.pw,
-            self.ph,
-            &[&s.image],
-            &[input],
-            &[],
-        )?;
-        if self.scale != 1.0 {
+        if self.backend.fused_prep() && self.scale != 1.0 {
             g.dispatch(
                 cb,
-                "rifeBGRADownsampleToRGB",
-                self.iw,
-                self.ih,
-                &[&s.internal],
+                "prepPair",
+                self.pw,
+                self.ph,
+                &[&s.image, &s.internal],
                 &[input],
-                &[
-                    (1, bytes(&(1.0 / self.scale))),
-                    (2, bytes(&[self.iw as u32, self.ih as u32])),
-                ],
+                &[(2, bytes(&((self.pw / self.iw) as u32)))],
             )?;
+        } else {
+            g.dispatch(
+                cb,
+                "rifeBGRAToRGB",
+                self.pw,
+                self.ph,
+                &[&s.image],
+                &[input],
+                &[],
+            )?;
+            if self.scale != 1.0 {
+                g.dispatch(
+                    cb,
+                    "rifeBGRADownsampleToRGB",
+                    self.iw,
+                    self.ih,
+                    &[&s.internal],
+                    &[input],
+                    &[
+                        (1, bytes(&(1.0 / self.scale))),
+                        (2, bytes(&[self.iw as u32, self.ih as u32])),
+                    ],
+                )?;
+            }
         }
         self.head.encode(
             cb,
@@ -851,7 +933,49 @@ impl Engine {
                 self.compare_resize_stage(i, probes, &inputs)?;
                 cb = g.command()?;
             }
-            if i == 0 {
+            if let Some(src) = &self.lastconv {
+                let scale = 16 >> i;
+                let depth = if i == 4 && self.backend.prunes() {
+                    20
+                } else {
+                    52
+                };
+                stage.encode(
+                    &cb,
+                    &inputs,
+                    &[data(src, &[1, h / scale / 2, w / scale / 2, depth])],
+                );
+                #[cfg(feature = "profile")]
+                if i > 0 && crate::gpu::profiling::SPLIT.get() {
+                    cb.finish()?;
+                    cb = g.command()?;
+                }
+                let next = if i == 0 { 0 } else { 1 - acc };
+                g.dispatch(
+                    &cb,
+                    "stageOutput",
+                    w,
+                    h,
+                    &[
+                        src,
+                        &p.flow[1 - next],
+                        &p.mask[1 - next],
+                        &p.flow[next],
+                        &p.mask[next],
+                        &p.feat[out_feat],
+                        #[cfg(test)]
+                        &p.raw_flow,
+                        #[cfg(test)]
+                        &p.raw_mask,
+                    ],
+                    &[],
+                    &[
+                        (8, bytes(&[w as u32, h as u32, scale as u32, depth as u32])),
+                        (9, bytes(&self.rounding.unwrap())),
+                    ],
+                )?;
+                acc = next;
+            } else if i == 0 {
                 stage.encode(
                     &cb,
                     &inputs,
@@ -935,6 +1059,22 @@ impl Engine {
                 cb = self.gpu.command()?;
             }
         }
+        let Some(FinalScratch {
+            fullwarp,
+            final_flow,
+        }) = &p.final_scratch
+        else {
+            g.dispatch(
+                &cb,
+                "finalWarp",
+                self.pw,
+                self.ph,
+                &[&p.flow[acc], &p.mask[acc]],
+                &[&p.src_full[0], &p.src_full[1], output],
+                &[(2, bytes(&[w as u32, h as u32]))],
+            )?;
+            return Ok(cb);
+        };
         if self.scale != 1.0 {
             g.dispatch(
                 &cb,
@@ -942,7 +1082,7 @@ impl Engine {
                 self.pw,
                 self.ph,
                 &[&p.flow[acc]],
-                &[&p.final_flow[0], &p.final_flow[1]],
+                &[&final_flow[0], &final_flow[1]],
                 &[
                     (1, bytes(&[w as u32, h as u32])),
                     (2, bytes(&(1.0 / self.scale))),
@@ -955,7 +1095,7 @@ impl Engine {
                 self.pw,
                 self.ph,
                 &[&p.flow[acc]],
-                &[&p.final_flow[0], &p.final_flow[1]],
+                &[&final_flow[0], &final_flow[1]],
                 &[],
             )?;
         }
@@ -965,8 +1105,8 @@ impl Engine {
                 "rifeBackwardWarpToBuffer",
                 self.pw,
                 self.ph,
-                &[&p.fullwarp[side]],
-                &[&p.src_full[side], &p.final_flow[side]],
+                &[&fullwarp[side]],
+                &[&p.src_full[side], &final_flow[side]],
                 &[(1, bytes(&[self.pw as u32, self.ph as u32]))],
             )?;
         }
@@ -976,7 +1116,7 @@ impl Engine {
                 "rifeBlendAndPack",
                 self.pw,
                 self.ph,
-                &[&p.fullwarp[0], &p.fullwarp[1], &p.mask[acc]],
+                &[&fullwarp[0], &fullwarp[1], &p.mask[acc]],
                 &[output],
                 &[],
             )?;
@@ -986,7 +1126,7 @@ impl Engine {
                 "rifeBlendUpsampleMaskAndPack",
                 self.pw,
                 self.ph,
-                &[&p.fullwarp[0], &p.fullwarp[1], &p.mask[acc]],
+                &[&fullwarp[0], &fullwarp[1], &p.mask[acc]],
                 &[output],
                 &[(3, bytes(&[w as u32, h as u32]))],
             )?;

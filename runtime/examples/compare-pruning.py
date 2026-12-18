@@ -88,8 +88,17 @@ def compare(root, mode, width, tier, phases, n):
                 print(backend, "gather", mean(v[-16*n+12::16]),
                       "prepacked graph", mean(v[-16*n+13::16]), flush=True)
             return
-        assert all(len(v) == 1 + 15 * (n + 3) for v in commands)
+        # Stage output fusion probes both flow and mask rounding at open,
+        # including at HQ. Keep those two commands outside phase timings.
+        for backend, v in zip(BACKENDS, commands):
+            probes = 2 if backend.endswith("output") else 0
+            assert len(v) == probes + 1 + 15 * (n + 3)
         report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
+        if "--output" in sys.argv:
+            for label, indices in (("stages", (1, 3, 4, 6, 7, 9, 10, 12, 13)), ("final", (14,))):
+                totals = [[sum(v[i+j] for j in indices)
+                           for i in range(len(v)-15*n, len(v), 15)] for v in commands]
+                report(f"{case}-{label}", n, totals)
         if downsample or "--warp" in sys.argv:
             warps = [[sum(v[i+j] for j in (2, 5, 8, 11))
                       for i in range(len(v)-15*n, len(v), 15)] for v in commands]
@@ -124,6 +133,8 @@ def report(case, n, values):
     for j in range(1, len(values)):
         paired(case, n, values[0], values[j], BACKENDS[0], BACKENDS[j])
     if len(values) == 4:
+        if "--matched" in sys.argv:
+            paired(case, n, values[2], values[3], BACKENDS[2], BACKENDS[3])
         paired(case, n, values[1], values[3], BACKENDS[1], BACKENDS[3])
 
 
@@ -142,6 +153,27 @@ if __name__ == "__main__":
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
     os.environ.pop("RIFE_PROFILE_PREPACKED", None)
+    if "--output" in sys.argv:
+        if "--matched" in sys.argv:
+            BACKENDS = ("graph", "output", "combined-early-padded", "combined-output")
+            compare(root, "plugin", 1920, "hq", 1, 48)
+            sys.exit(0)
+        if "--confirm" in sys.argv:
+            BACKENDS = ("combined-early-padded", "combined-stage-output",
+                        "combined-final-warp", "combined-output")
+            compare(root, "plugin", 1920, "hq", 1, 96)
+            sys.exit(0)
+        for base, prefix in (("graph", ""), ("combined-early-padded", "combined-")):
+            BACKENDS = (base, prefix+"stage-output", prefix+"final-warp", prefix+"output")
+            compare(root, "plugin", 1920, "hq", 1, 48)
+            compare(root, "split", 1920, "hq", 1, 16)
+            compare(root, "plugin", 1920, "hq", 3, 16)
+            compare(root, "plugin", 3840, "hq", 1, 16)
+            BACKENDS = (base, prefix+"prep-fusion", prefix+"final-warp", prefix+"output")
+            for width in (1920, 3840):
+                for tier in ("balanced", "fast"):
+                    compare(root, "plugin", width, tier, 1, 32)
+        sys.exit(0)
     if early or downsample or "--gather" in sys.argv or "--warp" in sys.argv:
         if "--combined-only" in sys.argv and (early or downsample or "--warp" in sys.argv):
             BACKENDS = BACKENDS[3:]

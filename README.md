@@ -165,6 +165,14 @@ same fused warp and resize on top of `combined32-both`, select
 or `combined-early-padded` on top of `combined32-down842`. Stage 0 always
 uses 15 channels. Stages 1–3 use 28 channels or 32 with zero padding.
 
+[Task 7 measurements](PROFILE.md#task-7--output-fusion) cover
+`stage-output` (post-convolution processing), `final-warp` (full-resolution
+sampling and blending), `output` (both) and `prep-fusion` (lower-tier
+input conversion only). Prefix any of these names with `combined-` to
+apply it to `combined-early-padded`. For example,
+`RIFE_METAL_BACKEND=combined-output` enables both output changes on
+top of Tasks 1–6b. Input conversion remains a separate experiment.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner
