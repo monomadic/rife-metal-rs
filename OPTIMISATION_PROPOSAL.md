@@ -4,7 +4,7 @@ Status: proposed, no implementation yet. Revised 2026-12-18.
 
 ## Summary
 
-The original author measured **78–84 ms per generated 1080p HQ frame** in
+The original author measured **77–85 ms per generated 1080p HQ frame** in
 unsplit streaming runs on an M4 Pro. That measurement predates per-stage
 plugin cancellation. We need a current plugin baseline before forecasting
 speedups.
@@ -33,7 +33,7 @@ plugin throughput and quality.
 
 | Measurement | Time | Interpretation |
 |---|---:|---|
-| Unsplit streaming, one phase, 1080p HQ | 78–84 ms | Historical frame timing |
+| Unsplit streaming, one phase, 1080p HQ | 77–85 ms (five runs: 77.4, 77.9, 80.9, 83.0, 84.7) | Historical frame timing |
 | Sum of separately synchronised sections below | 95.2–96.2 ms | Diagnostic only |
 | Stage 4 in the pipeline | 22.4 ms | Section timing |
 | Standalone complete stage 4 | ~29 ms | About 30% slower in isolation |
@@ -65,7 +65,7 @@ verify which host conversions the unsplit timer includes.
 
 | Graph ends after | Cumulative | Prefix delta |
 |---|---:|---:|
-| Concatenate 8 NHWC inputs in two steps (3+3+4+4+1+1+8+4 ch) into 28 ch at 1920×1088 | 13.8–14.9 ms | **~14 ms** |
+| Concatenate 8 NHWC inputs in one op (3+3+4+4+1+1+8+4 ch) into 28 ch at 1920×1088 | 13.8–14.9 ms | **~14 ms** |
 | + `conv0` (two stride-2 3×3 convolutions with leaky ReLU) | 17.0–18.0 ms | ~3 ms |
 | + 8 convblocks (conv, ×β, + residual, leaky) | 21.8–21.9 ms | ~4 ms |
 | + `lastconv` (4×4 stride-2 transposed convolution, 32 → 52 ch) | 28.0–29.2 ms | ~6–7 ms |
@@ -73,7 +73,8 @@ verify which host conversions the unsplit timer includes.
 | + slice into flow (4), mask (1) and feature (8) outputs | 32.3–33.7 ms | ~3 ms |
 
 The author timed each prefix as a separate executable for 20 runs after
-three warmups. Changing the requested output can change fusion, layout and
+three warmups. The experiment concatenated all 28 channels in one op; the
+real stage concatenates 24 and appends the flow separately. Changing the requested output can change fusion, layout and
 intermediate writes throughout the executable. **The concatenate cost in
 the running graph is unconfirmed.** The roughly 14 ms standalone result
 is a lead, neither a bound nor a saving to subtract from every stage.
@@ -345,8 +346,8 @@ milestones for 1080p HQ, one generated frame per source interval.
 | ≤33.3 ms | 30→60 fps interval budget |
 | 25–30 ms | Stretch goal |
 
-The actual 2× target is half the measured baseline. For example, 78–84 ms
-would require 39–42 ms under identical conditions. Set independent targets
+The actual 2× target is half the measured baseline. For example, 77–85 ms
+would require 38.5–42.5 ms under identical conditions. Set independent targets
 for balanced and fast. Their internal dimensions scale by ½ and ¼ while
 final output work remains full resolution.
 
