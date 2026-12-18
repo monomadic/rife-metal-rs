@@ -7,6 +7,7 @@ use objc2_metal_performance_shaders::MPSDataType;
 use objc2_metal_performance_shaders_graph::*;
 pub type T = Retained<MPSGraphTensor>;
 pub struct Builder {
+    prune_final: bool,
     pub g: Retained<MPSGraph>,
 }
 impl Default for Builder {
@@ -18,6 +19,7 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             g: unsafe { MPSGraph::new() },
+            prune_final: false,
         }
     }
     pub fn input(&self, shape: &[usize]) -> T {
@@ -31,6 +33,23 @@ impl Builder {
     }
     pub fn constant(&self, w: &Weights, name: &str) -> Result<T> {
         let (shape, bytes) = w.tensor(name)?;
+        // Transpose weights are [ky, kx, output, input]. Each spatial tap
+        // needs its own prefix, unlike the contiguous bias. The model loader
+        // has validated RIFE 4.26 shapes before any graph is built.
+        let compact;
+        let (shape, bytes): (&[usize], &[u8]) = match (self.prune_final, name) {
+            (true, "block4.lastconv.0.weight") => {
+                compact = bytes
+                    .as_chunks::<{ 52 * 32 * 2 }>()
+                    .0
+                    .iter()
+                    .flat_map(|tap| tap[..20 * 32 * 2].iter().copied())
+                    .collect::<Vec<_>>();
+                (&[4, 4, 20, 32], &compact)
+            }
+            (true, "block4.lastconv.0.bias") => (&[20], &bytes[..20 * 2]),
+            _ => (shape, bytes),
+        };
         Ok(unsafe {
             self.g.constantWithData_shape_dataType(
                 &NSData::with_bytes(bytes),
@@ -206,7 +225,12 @@ impl Builder {
         } else {
             self.mul(&f, &self.scalar(scale as f64))
         };
-        Ok(vec![f, self.slice(&x, 4, 1), self.slice(&x, 5, 8)])
+        let mask = self.slice(&x, 4, 1);
+        if self.prune_final && i == 4 {
+            Ok(vec![f, mask])
+        } else {
+            Ok(vec![f, mask, self.slice(&x, 5, 8)])
+        }
     }
     pub fn compile(self, inputs: Vec<T>, outputs: Vec<T>) -> Result<Compiled> {
         unsafe {
@@ -282,7 +306,18 @@ pub fn head(w: &Weights, iw: usize, ih: usize) -> Result<Compiled> {
     g.compile(vec![x], vec![y])
 }
 pub fn stage(w: &Weights, iw: usize, ih: usize, i: usize, scale: usize) -> Result<Compiled> {
-    let g = Builder::new();
+    build_stage(w, iw, ih, i, scale, false)
+}
+pub(crate) fn build_stage(
+    w: &Weights,
+    iw: usize,
+    ih: usize,
+    i: usize,
+    scale: usize,
+    prune_final: bool,
+) -> Result<Compiled> {
+    let mut g = Builder::new();
+    g.prune_final = prune_final && i == 4;
     let image = || g.input(&[1, ih, iw, 3]);
     let feature = || g.input(&[1, ih, iw, 4]);
     let mask = || g.input(&[1, ih, iw, 1]);

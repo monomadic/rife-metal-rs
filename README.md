@@ -131,6 +131,11 @@ bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured che
 [OPTIMISATION_PROPOSAL.md](OPTIMISATION_PROPOSAL.md) profiles where a 1080p HQ frame's
 time goes and proposes fused stage kernels to cut it.
 
+[Task 1 results](PROFILE.md#task-1--prune-the-final-feature-output) cover the
+experimental `RIFE_METAL_BACKEND=pruned` path, which skips eight unused feature
+channels in the last stage. The default is `graph`. Both use the same model
+and shaders. Set the variable before opening the engine or plugin session.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner

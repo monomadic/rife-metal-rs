@@ -17,7 +17,16 @@ pub fn run(
                 .collect()
         })
         .collect();
+    // Paired trials keep both engines warm but submit only one call at a time.
+    let paced = std::env::var_os("RIFE_PROFILE_PACED").is_some();
     for i in 0..n + 4 {
+        if paced {
+            use std::io::Write;
+            println!("ready {i}");
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            anyhow::ensure!(std::io::stdin().read_line(&mut line)? > 0, "driver closed");
+        }
         let t = Instant::now();
         let digest = process(i, &frames[i % 4])?;
         println!(

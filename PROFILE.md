@@ -235,3 +235,87 @@ the checked-in harness. The later diagnostic build added optional allocation
 sampling and a 65,536-event log cap, well above the measured event counts.
 The feature-enabled runtime passed its two unit tests and small-size Swift
 parity grid. All 19 plugin unit tests passed.
+
+## Task 1 · Prune the final feature output
+
+Measured 2026-12-19 on the same M4 Pro, AC power and RIFE 4.26 resources
+as Task 0. The default remains `graph`. Select `RIFE_METAL_BACKEND=pruned`
+at engine creation to test the candidate. Only the last stage changes.
+The graph keeps the first 20 output channels of each of the 16 spatial
+weight taps and the matching biases. After pixel shuffle, these yield
+four flow channels and one mask. The earlier stages still produce and
+consume eight features. Their scratch buffers are still required.
+
+### Exactness
+
+The impulse test checks every input channel's spatial phase and destination
+channel for both 52→13 and 20→5 shuffles. The cached comparison runs
+both engines in one process on the same moving synthetic pattern with
+deterministic noise. It reads back the private, unaccumulated f16 flow and
+mask after each phase completes and compares their bit patterns, then
+compares every output BGRA byte. Readbacks exist only in the unit test
+build and are excluded from timings.
+
+All twelve size/tier combinations passed (128×64, 130×66, 1920×1080,
+3840×2160 × HQ, balanced, fast). Each uses three consecutive cached pairs
+and phases 0.2, 0.5 and 0.8. **Zero differences across 623,554,560 f16
+values and 1,121,555,376 output bytes in 108 frames.** This establishes
+exactness for the tested inputs, device and OS. A different MPSGraph
+implementation can select different arithmetic for a new channel count.
+
+The independent Swift oracle also matched each backend on all 108 RGB16
+outputs with a different fixture (`RIFE_PARITY_FULL_SIZE=1`). Both backends
+passed all 19 Abner plugin unit tests and the legacy stream-history test.
+
+### Paired timing
+
+Both release processes stay warm. The driver alternates individual calls
+on identical cached RGB16 frames, reversing which backend runs first for
+each fixture on successive four-frame cycles. Each process primes once
+and warms up on three pairs. Waiting for the driver happens outside the
+timer. The comparison uses concurrent resident models but serial execution.
+All measured calls are included. No readback or parity test runs in the
+timed loop. The plugin measures only `Session::process` with normal progress
+and cancellation. The bare path measures `Pair::batch`. Stage 4 uses the
+Task 0 split timer around the whole graph, before accumulation.
+
+Use the same-session graph baseline below. The Task 0 measurements came
+from a different desktop load. Positive throughput is graph mean divided
+by pruned mean minus one. Times are ms per pair, including all phases in
+the three-phase case. Wins count pairs with lower pruned time.
+
+| Path | Size | Tier | Phases | Graph | Pruned | Median paired saving | Wins | Throughput |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Abner | 1080p | hq | 1 | 79.904 | 75.972 | 3.992 | 64/64 | +5.18% |
+| Stage 4 | 1080p | hq | 1 | 20.838 | 16.901 | 3.916 | 64/64 | +23.30% |
+| Bare | 1080p | hq | 1 | 77.901 | 74.098 | 3.776 | 64/64 | +5.13% |
+| Abner | 1080p | hq | 3 | 228.975 | 217.517 | 11.303 | 24/24 | +5.27% |
+| Abner | 1080p | balanced | 1 | 22.190 | 21.249 | 0.949 | 31/32 | +4.43% |
+| Abner | 1080p | fast | 1 | 10.188 | 9.988 | 0.165 | 23/32 | +2.00% |
+| Abner | 4K | hq | 1 | 315.674 | 299.486 | 15.987 | 32/32 | +5.41% |
+| Abner | 4K | balanced | 1 | 89.557 | 85.072 | 4.362 | 32/32 | +5.27% |
+| Abner | 4K | fast | 1 | 31.361 | 30.228 | 1.068 | 31/32 | +3.75% |
+
+At 1080p HQ one phase, the 3.93 ms mean plugin saving closely tracks
+the 3.94 ms saved inside stage 4. The stage took 18.9% less time, while
+plugin latency fell 4.9% and generated throughput rose 5.18%. The three-phase
+case saved 11.46 ms per pair. The result remains above the 33.3 ms per-pair
+goal. The 1080p fast difference was only 0.20 ms and less consistent.
+These are fixture-specific processing measurements on an active desktop.
+They exclude decode and encode. No production default has changed.
+
+A second 64-pair 1080p HQ plugin run after lint cleanup averaged 80.600 ms
+for Graph and 76.715 ms for Pruned (+5.06% throughput, 62/64 wins). The
+full direct bitwise comparison passed again on that build.
+
+### Reproduce Task 1
+
+Build both release examples as in Task 0 and run from the repository root
+with prepared resources. The comparison driver requires a fresh directory.
+The two ignored tests read the actual weights and run on Metal.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib pruning -- --ignored --test-threads=1 --nocapture
+python3 runtime/examples/compare-pruning.py /tmp/rife-task1
+```

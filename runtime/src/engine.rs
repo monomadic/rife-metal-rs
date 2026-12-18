@@ -30,7 +30,19 @@ struct Pool {
     stage_wf: [Texture; 2],
     final_flow: [Texture; 2],
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    #[default]
+    Graph,
+    Pruned,
+}
+#[cfg(test)]
+mod pruning;
+
 pub struct Engine {
+    #[cfg(test)]
+    captures: Option<Vec<Vec<u16>>>,
+    backend: Backend,
     gpu: Gpu,
     pool: Pool,
     slots: [Slot; 2],
@@ -82,9 +94,31 @@ pub fn timestep_half(value: f32) -> u16 {
 }
 impl Engine {
     pub fn new(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
-        objc2::rc::autoreleasepool(|_| Self::open(w, h, tier, model, shader))
+        let backend = match std::env::var("RIFE_METAL_BACKEND").as_deref() {
+            Ok("pruned") => Backend::Pruned,
+            Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
+            _ => anyhow::bail!("expected RIFE_METAL_BACKEND=graph or pruned"),
+        };
+        Self::new_with_backend(w, h, tier, model, shader, backend)
     }
-    fn open(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
+    pub fn new_with_backend(
+        w: usize,
+        h: usize,
+        tier: &str,
+        model: &Path,
+        shader: &Path,
+        backend: Backend,
+    ) -> Result<Self> {
+        objc2::rc::autoreleasepool(|_| Self::open(w, h, tier, model, shader, backend))
+    }
+    fn open(
+        w: usize,
+        h: usize,
+        tier: &str,
+        model: &Path,
+        shader: &Path,
+        backend: Backend,
+    ) -> Result<Self> {
         ensure!(
             (16..=8192).contains(&w) && (16..=4320).contains(&h),
             "unsupported image dimensions"
@@ -108,7 +142,7 @@ impl Engine {
             .scale_list
             .iter()
             .enumerate()
-            .map(|(i, &s)| graph::stage(&weights, iw, ih, i, s))
+            .map(|(i, &s)| graph::build_stage(&weights, iw, ih, i, s, backend == Backend::Pruned))
             .collect::<Result<Vec<_>>>()?;
         let add_flow = graph::addition(iw, ih, 4)?;
         let add_mask = graph::addition(iw, ih, 1)?;
@@ -189,6 +223,9 @@ impl Engine {
             None
         };
         Ok(Self {
+            #[cfg(test)]
+            captures: None,
+            backend,
             gpu,
             pool,
             slots: [s0?, s1?],
@@ -489,6 +526,11 @@ impl Engine {
                 polling.then_some(&mut stage_done);
             let cb = self.infer(cb, curr, &output_view.texture, between)?;
             cb.finish()?;
+            #[cfg(test)]
+            if let Some(mut captures) = self.captures.take() {
+                captures.push(self.read_final_stage()?);
+                self.captures = Some(captures);
+            }
             if let Some(step) = step.as_mut() {
                 step(base + stages)?;
             }
@@ -557,15 +599,17 @@ impl Engine {
                     ],
                 );
             } else {
-                stage.encode(
-                    &cb,
-                    &inputs,
-                    &[
-                        data(&p.raw_flow, &f4),
-                        data(&p.raw_mask, &mask),
-                        data(&p.feat[out_feat], &f8),
-                    ],
-                );
+                let flow = data(&p.raw_flow, &f4);
+                let raw_mask = data(&p.raw_mask, &mask);
+                if self.backend == Backend::Pruned && i + 1 == self.stages.len() {
+                    stage.encode(&cb, &inputs, &[flow, raw_mask]);
+                } else {
+                    stage.encode(
+                        &cb,
+                        &inputs,
+                        &[flow, raw_mask, data(&p.feat[out_feat], &f8)],
+                    );
+                }
                 #[cfg(feature = "profile")]
                 if crate::gpu::profiling::SPLIT.get() {
                     cb.finish()?;
