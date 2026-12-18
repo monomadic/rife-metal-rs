@@ -128,6 +128,8 @@ parity, complete-video checks and sustained performance measurements.
 model path, full wall time, and stage times. Stages overlap; do not add them.
 Compare `wall_s` and `output_fps_end_to_end` using identical input, tier, encoder,
 bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured checks.
+[OPTIMISATION_PROPOSAL.md](OPTIMISATION_PROPOSAL.md) profiles where a 1080p HQ frame's
+time goes and proposes fused stage kernels to cut it.
 
 ## In-memory host interface
 
