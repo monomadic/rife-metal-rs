@@ -7,7 +7,9 @@ from pathlib import Path
 from statistics import mean, median
 
 BACKENDS = ("graph", "pruned")
-if "--gather" in sys.argv:
+if "--warp" in sys.argv:
+    BACKENDS = ("graph", "warp-side", "warp-both", "combined32", "combined32-side", "combined32-both")
+elif "--gather" in sys.argv:
     BACKENDS = ("graph", "gather28", "gather32", "combined-prep", "combined28", "combined32")
 elif "--prep" in sys.argv:
     BACKENDS = ("graph", "combined", "prep", "combined-prep")
@@ -80,6 +82,10 @@ def compare(root, mode, width, tier, phases, n):
             return
         assert all(len(v) == 1 + 15 * (n + 3) for v in commands)
         report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
+        if "--warp" in sys.argv:
+            warps = [[sum(v[i+j] for j in (2, 5, 8, 11))
+                      for i in range(len(v)-15*n, len(v), 15)] for v in commands]
+            report(f"{case}-warps", n, warps)
         for stage, index in enumerate((1, 3, 6, 9, 12)):
             report(f"{case}-stage{stage}", n, [v[-15*n+index::15] for v in commands])
     else:
@@ -128,8 +134,12 @@ if __name__ == "__main__":
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
     os.environ.pop("RIFE_PROFILE_PREPACKED", None)
-    if "--gather" in sys.argv:
-        if "--controls" in sys.argv:
+    if "--gather" in sys.argv or "--warp" in sys.argv:
+        if "--combined-only" in sys.argv and "--warp" in sys.argv:
+            BACKENDS = BACKENDS[3:]
+            compare(root, "plugin", 1920, "hq", 1, 96)
+            sys.exit(0)
+        if "--controls" in sys.argv and "--gather" in sys.argv:
             gather_controls(root)
             BACKENDS = ("gather28", "gather32", "combined28", "combined32")
             os.environ["RIFE_PROFILE_PREPACKED"] = "1"

@@ -419,3 +419,137 @@ fn packed_combined28() -> Result<()> {
 fn packed_combined32() -> Result<()> {
     cached_parity(Backend::Combined32, false)
 }
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn fused_warp_both() -> Result<()> {
+    cached_parity(Backend::WarpBoth, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn fused_warp_side() -> Result<()> {
+    cached_parity(Backend::WarpSide, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn fused_combined32_both() -> Result<()> {
+    cached_parity(Backend::Combined32Both, false)
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn fused_combined32_side() -> Result<()> {
+    cached_parity(Backend::Combined32Side, false)
+}
+
+// Exercise fractional motion on every border, including displacements
+// larger than the image, without relying on learned flow to hit these cases.
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn fused_border_samples() -> Result<()> {
+    let (model, shader) = abi::resources()?;
+    let (w, h) = (128, 64);
+    let n = w * h;
+    let run = |backend| -> Result<Vec<u16>> {
+        let mut engine = Engine::new_with_backend(w, h, "hq", &model, &shader, backend)?;
+        let g = &engine.gpu;
+        let p = &mut engine.pool;
+        let cb = g.command()?;
+        let flow = g.buffer(n * 8, true)?;
+        // Half bits for zero, +/- quarter, +/- half, +/- 1.5 and +/- 256.
+        let offsets = [
+            0u16, 0x3400, 0xb400, 0x3800, 0xb800, 0x3e00, 0xbe00, 0x5c00, 0xdc00,
+        ];
+        unsafe {
+            let data =
+                std::slice::from_raw_parts_mut(flow.contents().as_ptr().cast::<u16>(), n * 4);
+            for (i, f) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for (j, v) in f.iter_mut().enumerate() {
+                    *v = offsets[(i / (if j % 2 == 0 { 1 } else { 9 }) + j * 2) % 9];
+                }
+            }
+        }
+        for side in 0..2 {
+            p.warped[side] = g.buffer(n * 6, true)?;
+            p.wf[side] = g.buffer(n * 8, true)?;
+            let slot = &engine.slots[side];
+            for (name, src, dst, c) in [
+                ("rifeRGBBufToRGBATex", &slot.image, &p.src_int[side], 3),
+                ("rife4ChBufToRGBATex", &slot.feature, &p.feature[side], 4),
+            ] {
+                let values = unsafe {
+                    std::slice::from_raw_parts_mut(src.contents().as_ptr().cast::<u16>(), n * c)
+                };
+                for (i, v) in values.iter_mut().enumerate() {
+                    *v = 0x3000 + ((i * 773 + side * 941) % 3072) as u16;
+                    if c == 4 && i % 3 == 0 {
+                        *v |= 0x8000;
+                    }
+                }
+                g.dispatch(&cb, name, w, h, &[src], &[dst], &[])?;
+            }
+        }
+        p.encode_warp(g, &cb, &flow, w, h)?;
+        cb.finish()?;
+        let mut out = Vec::new();
+        for buf in p.warped.iter().chain(&p.wf) {
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u16>(), buf.length() / 2)
+            });
+        }
+        Ok(out)
+    };
+    let expected = run(Backend::Graph)?;
+    for backend in [Backend::WarpSide, Backend::WarpBoth] {
+        let actual = run(backend)?;
+        ensure!(actual == expected, "{backend:?} border sample mismatch");
+    }
+    Ok(())
+}
+
+// Pipe decoded BGRA frames through stdin. Withhold odd frames and require
+// every predicted midpoint to match Graph before any video encoding.
+#[test]
+#[ignore = "requires Metal, RIFE resources and a BGRA stream on stdin"]
+fn fused_video_midpoints() -> Result<()> {
+    use std::io::Read;
+    let (model, shader) = abi::resources()?;
+    let (w, h) = (1920, 1080);
+    let mut input = std::io::stdin().lock();
+    let mut pixels = vec![0; w * h * 4];
+    let mut frames = 0usize;
+    let mut engines = [
+        Backend::Graph,
+        Backend::WarpSide,
+        Backend::WarpBoth,
+        Backend::Combined32,
+        Backend::Combined32Side,
+        Backend::Combined32Both,
+    ]
+    .into_iter()
+    .map(|backend| Engine::new_with_backend(w, h, "hq", &model, &shader, backend))
+    .collect::<Result<Vec<_>>>()?;
+    while input.read(&mut pixels[..1])? != 0 {
+        input.read_exact(&mut pixels[1..])?;
+        frames += 1;
+        if frames.is_multiple_of(2) {
+            continue;
+        }
+        let phases: &[f32] = if frames == 1 { &[] } else { &[0.5] };
+        let reference = engines[0].push_bgra(&pixels, phases)?;
+        ensure!(reference.len() == phases.len(), "missing midpoint");
+        for engine in &mut engines[1..] {
+            ensure!(
+                engine.push_bgra(&pixels, phases)? == reference,
+                "{:?} mismatch at frame {}",
+                engine.backend,
+                frames.saturating_sub(2)
+            );
+        }
+    }
+    ensure!(frames >= 3, "need at least three frames");
+    println!("{} exact midpoints per backend", (frames - 1) / 2);
+    Ok(())
+}

@@ -11,3 +11,7 @@ Shared Metal infrastructure is provided by topaz-rs/crates/metal-bridge
 
 The stage 4 input gather in src/kernels/stage4.metal is original to this
 repository and is compiled from source by the optional gather backends.
+
+src/kernels/warp.metal adapts the pixel-coordinate sampling in the upstream
+BackwardWarp.metal cited above to read packed flow and write image and
+feature buffers directly. The optional fused warp backends compile it at runtime.

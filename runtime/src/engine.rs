@@ -25,10 +25,17 @@ struct Pool {
     src_full: [Texture; 2],
     src_int: [Texture; 2],
     feature: [Texture; 2],
-    stage_flow: [Texture; 2],
-    stage_warp: [Texture; 2],
-    stage_wf: [Texture; 2],
+    warp: Warp,
     final_flow: [Texture; 2],
+}
+enum Warp {
+    Both,
+    PerSide,
+    Reference {
+        stage_flow: [Texture; 2],
+        stage_warp: [Texture; 2],
+        stage_wf: [Texture; 2],
+    },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
@@ -43,19 +50,29 @@ pub enum Backend {
     Gather32,
     Combined28,
     Combined32,
+    WarpBoth,
+    WarpSide,
+    Combined32Both,
+    Combined32Side,
 }
 impl Backend {
     pub(crate) fn gather(self) -> Option<usize> {
         match self {
             Self::Gather28 | Self::Combined28 => Some(28),
-            Self::Gather32 | Self::Combined32 => Some(32),
+            Self::Gather32 | Self::Combined32 | Self::Combined32Both | Self::Combined32Side => {
+                Some(32)
+            }
             _ => None,
         }
     }
     fn includes_first_three(self) -> bool {
         matches!(
             self,
-            Self::CombinedPrep | Self::Combined28 | Self::Combined32
+            Self::CombinedPrep
+                | Self::Combined28
+                | Self::Combined32
+                | Self::Combined32Both
+                | Self::Combined32Side
         )
     }
     pub(crate) fn prunes(self) -> bool {
@@ -138,6 +155,10 @@ impl Engine {
             Ok("gather28") => Backend::Gather28,
             Ok("gather32") => Backend::Gather32,
             Ok("combined28") => Backend::Combined28,
+            Ok("warp-both") => Backend::WarpBoth,
+            Ok("warp-side") => Backend::WarpSide,
+            Ok("combined32-both") => Backend::Combined32Both,
+            Ok("combined32-side") => Backend::Combined32Side,
             Ok("combined32") => Backend::Combined32,
             Ok("prep") => Backend::Prep,
             Ok("combined-prep") => Backend::CombinedPrep,
@@ -145,7 +166,7 @@ impl Engine {
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28 or combined32")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep, combined-prep, gather28, gather32, combined28, combined32, warp-both, warp-side, combined32-both or combined32-side")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -185,6 +206,14 @@ impl Engine {
         let (iw, ih) = ((pw as f32 * scale) as usize, (ph as f32 * scale) as usize);
         let weights = Weights::load(model)?;
         let mut gpu = Gpu::new(shader)?;
+        let fused = match backend {
+            Backend::WarpBoth | Backend::Combined32Both => Some(true),
+            Backend::WarpSide | Backend::Combined32Side => Some(false),
+            _ => None,
+        };
+        if let Some(both) = fused {
+            gpu.prepare_warp(both)?;
+        }
         let packed = if let Some(c) = backend.gather() {
             gpu.prepare_gather(c)?;
             Some((gpu.buffer(iw * ih * c * 2, false)?, c))
@@ -247,18 +276,24 @@ impl Engine {
                 it(MTLPixelFormat::RGBA16Float)?,
                 it(MTLPixelFormat::RGBA16Float)?,
             ],
-            stage_flow: [
-                it(MTLPixelFormat::RG16Float)?,
-                it(MTLPixelFormat::RG16Float)?,
-            ],
-            stage_warp: [
-                it(MTLPixelFormat::RGBA16Float)?,
-                it(MTLPixelFormat::RGBA16Float)?,
-            ],
-            stage_wf: [
-                it(MTLPixelFormat::RGBA16Float)?,
-                it(MTLPixelFormat::RGBA16Float)?,
-            ],
+            warp: match fused {
+                Some(true) => Warp::Both,
+                Some(false) => Warp::PerSide,
+                None => Warp::Reference {
+                    stage_flow: [
+                        it(MTLPixelFormat::RG16Float)?,
+                        it(MTLPixelFormat::RG16Float)?,
+                    ],
+                    stage_warp: [
+                        it(MTLPixelFormat::RGBA16Float)?,
+                        it(MTLPixelFormat::RGBA16Float)?,
+                    ],
+                    stage_wf: [
+                        it(MTLPixelFormat::RGBA16Float)?,
+                        it(MTLPixelFormat::RGBA16Float)?,
+                    ],
+                },
+            },
             final_flow: [
                 ft(MTLPixelFormat::RG16Float)?,
                 ft(MTLPixelFormat::RG16Float)?,
@@ -768,53 +803,7 @@ impl Engine {
             if i + 1 == self.stages.len() {
                 continue;
             }
-            g.dispatch(
-                &cb,
-                "rifeFlowSplit",
-                w,
-                h,
-                &[&p.flow[acc]],
-                &[&p.stage_flow[0], &p.stage_flow[1]],
-                &[],
-            )?;
-            for side in 0..2 {
-                g.dispatch(
-                    &cb,
-                    "rifeBackwardWarp",
-                    w,
-                    h,
-                    &[],
-                    &[&p.src_int[side], &p.stage_flow[side], &p.stage_warp[side]],
-                    &[],
-                )?;
-                g.dispatch(
-                    &cb,
-                    "rifeRGBATexToRGBBuf",
-                    w,
-                    h,
-                    &[&p.warped[side]],
-                    &[&p.stage_warp[side]],
-                    &[],
-                )?;
-                g.dispatch(
-                    &cb,
-                    "rifeBackwardWarp",
-                    w,
-                    h,
-                    &[],
-                    &[&p.feature[side], &p.stage_flow[side], &p.stage_wf[side]],
-                    &[],
-                )?;
-                g.dispatch(
-                    &cb,
-                    "rifeRGBATexTo4ChBuf",
-                    w,
-                    h,
-                    &[&p.wf[side]],
-                    &[&p.stage_wf[side]],
-                    &[],
-                )?;
-            }
+            p.encode_warp(g, &cb, &p.flow[acc], w, h)?;
             #[cfg(feature = "profile")]
             if crate::gpu::profiling::SPLIT.get() {
                 cb.finish()?;
@@ -883,6 +872,100 @@ impl Engine {
             )?;
         }
         Ok(cb)
+    }
+}
+
+impl Pool {
+    fn encode_warp(&self, g: &Gpu, cb: &Command, flow: &Buffer, w: usize, h: usize) -> Result<()> {
+        match &self.warp {
+            Warp::Both => g.dispatch(
+                cb,
+                "intermediateWarp",
+                w,
+                h,
+                &[
+                    flow,
+                    &self.warped[0],
+                    &self.wf[0],
+                    &self.warped[1],
+                    &self.wf[1],
+                ],
+                &[
+                    &self.src_int[0],
+                    &self.feature[0],
+                    &self.src_int[1],
+                    &self.feature[1],
+                ],
+                &[],
+            )?,
+            Warp::PerSide => {
+                for side in 0..2 {
+                    g.dispatch(
+                        cb,
+                        "intermediateWarp",
+                        w,
+                        h,
+                        &[flow, &self.warped[side], &self.wf[side]],
+                        &[&self.src_int[side], &self.feature[side]],
+                        &[(3, bytes(&(side as u32)))],
+                    )?;
+                }
+            }
+            Warp::Reference {
+                stage_flow,
+                stage_warp,
+                stage_wf,
+            } => {
+                g.dispatch(
+                    cb,
+                    "rifeFlowSplit",
+                    w,
+                    h,
+                    &[flow],
+                    &[&stage_flow[0], &stage_flow[1]],
+                    &[],
+                )?;
+                for side in 0..2 {
+                    g.dispatch(
+                        cb,
+                        "rifeBackwardWarp",
+                        w,
+                        h,
+                        &[],
+                        &[&self.src_int[side], &stage_flow[side], &stage_warp[side]],
+                        &[],
+                    )?;
+                    g.dispatch(
+                        cb,
+                        "rifeRGBATexToRGBBuf",
+                        w,
+                        h,
+                        &[&self.warped[side]],
+                        &[&stage_warp[side]],
+                        &[],
+                    )?;
+                    g.dispatch(
+                        cb,
+                        "rifeBackwardWarp",
+                        w,
+                        h,
+                        &[],
+                        &[&self.feature[side], &stage_flow[side], &stage_wf[side]],
+                        &[],
+                    )?;
+                    g.dispatch(
+                        cb,
+                        "rifeRGBATexTo4ChBuf",
+                        w,
+                        h,
+                        &[&self.wf[side]],
+                        &[&stage_wf[side]],
+                        &[],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

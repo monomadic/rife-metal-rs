@@ -733,3 +733,114 @@ python3 runtime/examples/compare-pruning.py /tmp/rife-stage4 --gather
 python3 runtime/examples/compare-pruning.py /tmp/rife-stage4-repeat --gather --confirm
 python3 runtime/examples/compare-pruning.py /tmp/rife-stage4-controls --gather --controls
 ```
+
+## Task 4 — Intermediate warps
+
+The four intermediate warps each used nine dispatches (one flow split,
+four texture warps and four conversions). The new Metal path reads the
+accumulated half4 flow and samples RGB and features with the original
+pixel-centred linear clamp sampler. It stores half values directly into
+the existing packed buffers. The side variant dispatches twice per warp.
+The both variant dispatches once. Neither changes resizing, accumulation,
+cancellation boundaries or the final full-resolution warp.
+
+The fused paths omit two RG16Float and four RGBA16Float scratch textures.
+At 40 bytes per padded internal pixel this removes 79.69 MiB at 1080p HQ
+and 318.75 MiB at 4K HQ before allocation alignment. These are nominal
+payload sizes. Graph remains the default.
+
+### Paired measurements
+
+M4 Pro, active desktop, release build. Same warmed inputs and alternating
+calls as Task 6a. Times are means in ms per call, excluding decode and
+encode. The final number in each case is the number of generated frames
+per call. The three-phase row therefore measures a whole three-frame
+batch. Graph and combined32 each have their own two variants. The two
+percentage columns give throughput change against the respective base
+in side / both order. 4K HQ uses separate triplets to bound memory.
+The split row sums the four separately synchronised warp commands at
+1080p HQ and is diagnostic only.
+
+| Case | Pairs | Graph | Side | Both | combined32 | + side | + both | Standalone gain | Incremental gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 24 | 80.660 | 77.656 | 77.854 | 41.171 | 38.343 | 38.139 | +3.87% / +3.60% | +7.37% / +7.95% |
+| plugin-1920-balanced-1 | 24 | 23.792 | 22.894 | 22.777 | 15.757 | 15.324 | 15.033 | +3.92% / +4.46% | +2.83% / +4.82% |
+| plugin-1920-fast-1 | 24 | 10.907 | 10.521 | 10.440 | 9.631 | 9.443 | 9.422 | +3.66% / +4.47% | +1.99% / +2.22% |
+| plugin-1920-hq-1 | 48 | 81.675 | 78.872 | 79.056 | 44.034 | 40.028 | 39.473 | +3.55% / +3.31% | +10.01% / +11.56% |
+| plugin-1920-hq-3 | 24 | 246.080 | 239.333 | 244.199 | 126.182 | 116.595 | 114.908 | +2.82% / +0.77% | +8.22% / +9.81% |
+| plugin-3840-balanced-1 | 24 | 96.592 | 94.830 | 94.524 | 56.630 | 53.457 | 52.782 | +1.86% / +2.19% | +5.94% / +7.29% |
+| plugin-3840-fast-1 | 24 | 32.733 | 31.106 | 31.380 | 23.862 | 23.149 | 23.195 | +5.23% / +4.31% | +3.08% / +2.87% |
+| plugin-3840-hq-1 | 24 | 393.169 | 373.651 | 378.121 | 191.860 | 181.429 | 180.720 | +5.22% / +3.98% | +5.75% / +6.16% |
+| split warp sum | 24 | 6.006 | 3.434 | 3.144 | 6.047 | 3.435 | 3.113 | +74.91% / +91.01% | +76.03% / +94.25% |
+| plugin-1920-hq-1 repeat | 48 | 93.091 | 91.338 | 89.815 | 50.940 | 48.178 | 50.305 | +1.92% / +3.65% | +5.73% / +1.26% |
+
+Single-dispatch plugin comparisons, ms per generated frame. P95 uses the
+nearest rank. Wins compare matched calls.
+
+| Case | Base | Median paired saving | Wins | Base P95 | Both P95 |
+|---|---|---:|---:|---:|---:|
+| plugin-1920-hq-1 | Graph | 2.748 | 46/48 | 87.922 | 82.511 |
+| plugin-1920-hq-1 | combined32 | 2.925 | 48/48 | 44.659 | 42.018 |
+| plugin-3840-hq-1 | Graph | 14.223 | 17/24 | 441.494 | 478.625 |
+| plugin-3840-hq-1 | combined32 | 12.004 | 24/24 | 210.836 | 200.849 |
+| plugin-1920-hq-1 repeat | Graph | 3.291 | 40/48 | 104.182 | 113.834 |
+| plugin-1920-hq-1 repeat | combined32 | 2.938 | 42/48 | 62.452 | 74.068 |
+
+In the first 1080p HQ comparison, a 124 ms combined32 sample inflated the
+mean saving. In the repeat, combined32-both took 147 and 105 ms on two
+calls, reducing its mean improvement to 1.26% and worsening P95. All
+samples are retained. The paired median saving was 2.93 ms in both
+runs to within 0.01 ms. The split measurement also suggests about 3 ms
+saved across the four warps. These runs do not establish idle performance.
+
+A third 1080p HQ run limited to the three combined paths gave the
+following results over 96 matched plugin calls each.
+
+| Backend | Mean ms | P95 ms | Median paired saving ms | Throughput gain | Wins vs combined32 |
+|---|---:|---:|---:|---:|---:|
+| combined32 | 41.637 | 43.076 | — | — | — |
+| combined32-side | 38.955 | 40.274 | 2.626 | 6.88% | 96/96 |
+| combined32-both | 38.768 | 39.779 | 2.825 | 7.40% | 96/96 |
+
+Prefer combined32-both for the next HQ experiment. It beat the two-dispatch
+version in 65 of 96 calls, a small 0.186 ms median advantage. Neither
+layout was consistently faster across all workloads. At 38.768 ms the
+single-dispatch path is still 5.47 ms above the 33.3 ms goal.
+
+### Accuracy
+
+All four variants matched Graph bit for bit across all tiers at 128×64,
+padded 130×66, 1080p and 4K, with three consecutive cached pairs and
+phases 0.2, 0.5 and 0.8. Per variant this covered 623,554,560 raw final
+stage flow and mask values and 1,121,555,376 BGRA bytes. Each also passed
+108 RGB16 comparisons against Swift, the legacy history test and 19
+plugin tests. Both kernel layouts separately matched all 114,688 half
+values in a direct RGB and feature test with signed fractional motion,
+zero flow and offsets beyond every edge.
+
+On a 30 fps real clip, 121 source frames (720×720 scaled to 1080×1080
+and padded to 1920×1080) produced 60 withheld midpoints per backend.
+All five alternatives including combined32 matched Graph byte for byte
+at HQ before encoding. Identical predictions give identical scores
+against any common reference. This checks preservation, not absolute
+quality. The original native 1080p handheld fixture was not identified
+and the wider multi-clip quality suite remains outstanding.
+
+### Reproduce Task 4
+
+Build the Task 0 release examples and set `RIFE_SWIFT_REFERENCE` as for
+Task 6a. Use fresh benchmark directories. The video test accepts raw
+1920×1080 BGRA on stdin.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib fused_ -- --ignored --skip fused_video_midpoints --nocapture --test-threads=1
+ffmpeg -loglevel error -i "$CLIP" -frames:v 121 -vf 'scale=1080:1080,pad=1920:1080:420:0' -pix_fmt bgra -f rawvideo - | cargo test --release --locked -p rife-runtime --lib fused_video_midpoints -- --ignored --nocapture
+for backend in warp-side warp-both combined32-side combined32-both; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored --nocapture
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task4-grid --warp
+python3 runtime/examples/compare-pruning.py /tmp/rife-task4-repeat --warp --confirm
+python3 runtime/examples/compare-pruning.py /tmp/rife-task4-combined --warp --combined-only
+```

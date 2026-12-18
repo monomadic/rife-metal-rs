@@ -55,13 +55,24 @@ impl Gpu {
             "#define CHANNELS {channels}\n{}",
             include_str!("kernels/stage4.metal")
         );
+        self.compile_kernel("stage4Gather", &source)
+    }
+    pub(crate) fn prepare_warp(&mut self, both: bool) -> Result<()> {
+        let source = format!(
+            "#define BOTH {}\n{}",
+            u8::from(both),
+            include_str!("kernels/warp.metal")
+        );
+        self.compile_kernel("intermediateWarp", &source)
+    }
+    fn compile_kernel(&mut self, name: &'static str, source: &str) -> Result<()> {
         let device = self.context.device();
-        let lib = device.newLibraryWithSource_options_error(&NSString::from_str(&source), None)?;
+        let lib = device.newLibraryWithSource_options_error(&NSString::from_str(source), None)?;
         let func = lib
-            .newFunctionWithName(&NSString::from_str("stage4Gather"))
-            .context("missing stage4Gather")?;
+            .newFunctionWithName(&NSString::from_str(name))
+            .context(name)?;
         self.kernels.insert(
-            "stage4Gather",
+            name,
             device.newComputePipelineStateWithFunction_error(&func)?,
         );
         Ok(())

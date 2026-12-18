@@ -150,6 +150,11 @@ stage 4 input gathers. For the gather alone, set `RIFE_METAL_BACKEND` to
 1–3. These paths compile the bundled Metal source at engine creation. The
 default `graph` path does not compile it or allocate the packing buffer.
 
+[Task 4 results](PROFILE.md#task-4--intermediate-warps) compare
+`warp-side` (one dispatch per side) and `warp-both` (one for both sides).
+Use `combined32-side` or `combined32-both` to add the same change to
+`combined32`. All four keep the original full-resolution final warp.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner
