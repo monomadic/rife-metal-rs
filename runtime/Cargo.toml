@@ -27,3 +27,14 @@ objc2-video-toolbox = "0.3"
 block2 = "0.6"
 [dev-dependencies]
 libloading = "0.8"
+
+[features]
+profile = []
+
+[[example]]
+name = "profile"
+required-features = ["profile"]
+
+[[example]]
+name = "stagebreak"
+required-features = ["profile"]

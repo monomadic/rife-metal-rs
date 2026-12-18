@@ -115,7 +115,11 @@ impl Pair {
                 step(1, total)?;
             }
         }
+        #[cfg(feature = "profile")]
+        let start = std::time::Instant::now();
         self.right.fill_rgb16(b)?;
+        #[cfg(feature = "profile")]
+        crate::gpu::profiling::host("input", start);
         let generated = match step {
             Some(step) => self
                 .engine
@@ -124,7 +128,11 @@ impl Pair {
         };
         ensure!(generated.len() == phases.len(), "unexpected output count");
         for (frame, dst) in generated.iter().zip(outputs.iter_mut()) {
+            #[cfg(feature = "profile")]
+            let start = std::time::Instant::now();
             frame.rgb16_into(dst)?;
+            #[cfg(feature = "profile")]
+            crate::gpu::profiling::host("output", start);
         }
         Ok(())
     }

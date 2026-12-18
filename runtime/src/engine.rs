@@ -425,7 +425,11 @@ impl Engine {
             "invalid phases"
         );
         let view = if let Some(padded) = &mut self.padded_input {
+            #[cfg(feature = "profile")]
+            let start = std::time::Instant::now();
             image.pad_into(padded)?;
+            #[cfg(feature = "profile")]
+            crate::gpu::profiling::host("pad", start);
             self.cache.view(padded)?
         } else {
             self.cache.view(image)?
@@ -445,7 +449,11 @@ impl Engine {
             return Ok(vec![]);
         }
         // One phase without a step callback shares the features' command buffer.
-        if phases.len() > 1 || step.is_some() {
+        #[cfg(feature = "profile")]
+        let split = crate::gpu::profiling::SPLIT.get();
+        #[cfg(not(feature = "profile"))]
+        let split = false;
+        if phases.len() > 1 || step.is_some() || split {
             cb.finish()?;
             if let Some(step) = step.as_mut() {
                 step(1)?;
@@ -484,7 +492,11 @@ impl Engine {
             if let Some(step) = step.as_mut() {
                 step(base + stages)?;
             }
+            #[cfg(feature = "profile")]
+            let start = std::time::Instant::now();
             outputs.push(output.crop(self.w, self.h)?);
+            #[cfg(feature = "profile")]
+            crate::gpu::profiling::host("crop", start);
         }
         self.prev = curr;
         Ok(outputs)
@@ -554,6 +566,11 @@ impl Engine {
                         data(&p.feat[out_feat], &f8),
                     ],
                 );
+                #[cfg(feature = "profile")]
+                if crate::gpu::profiling::SPLIT.get() {
+                    cb.finish()?;
+                    cb = g.command()?;
+                }
                 if let Some(rounding) = self.rounding {
                     g.dispatch(
                         &cb,
@@ -584,6 +601,11 @@ impl Engine {
                     );
                 }
                 acc = 1 - acc;
+            }
+            #[cfg(feature = "profile")]
+            if crate::gpu::profiling::SPLIT.get() {
+                cb.finish()?;
+                cb = g.command()?;
             }
             feat = out_feat;
             if i + 1 == self.stages.len() {
@@ -635,6 +657,11 @@ impl Engine {
                     &[&p.stage_wf[side]],
                     &[],
                 )?;
+            }
+            #[cfg(feature = "profile")]
+            if crate::gpu::profiling::SPLIT.get() {
+                cb.finish()?;
+                cb = g.command()?;
             }
             if let Some(between) = between.as_mut() {
                 cb.finish()?;

@@ -92,6 +92,10 @@ impl Gpu {
             .commandBuffer()
             .context("Metal command buffer")?;
         Ok(Command {
+            #[cfg(feature = "profile")]
+            start: std::time::Instant::now(),
+            #[cfg(feature = "profile")]
+            first: cb.clone(),
             cb: unsafe { MPSCommandBuffer::commandBufferWithCommandBuffer(&cb) },
             encoder: RefCell::new(None),
         })
@@ -153,6 +157,10 @@ impl Gpu {
     }
 }
 pub struct Command {
+    #[cfg(feature = "profile")]
+    start: std::time::Instant,
+    #[cfg(feature = "profile")]
+    first: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     pub cb: Retained<MPSCommandBuffer>,
     encoder: RefCell<Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>>,
 }
@@ -164,9 +172,13 @@ impl Command {
     }
     pub fn finish(self) -> Result<()> {
         self.end_compute();
+        #[cfg(feature = "profile")]
+        let commit = std::time::Instant::now();
         self.cb.commit();
         self.cb.waitUntilCompleted();
         let raw = unsafe { self.cb.commandBuffer() };
+        #[cfg(feature = "profile")]
+        profiling::command(self.start, commit, &self.first, &raw);
         ensure!(
             raw.status() == MTLCommandBufferStatus::Completed,
             "Metal command failed: {:?}",
@@ -269,5 +281,50 @@ impl TextureCache {
                 _image: image.clone(),
             })
         }
+    }
+}
+
+#[cfg(feature = "profile")]
+pub mod profiling {
+    use super::*;
+    use std::{cell::Cell, time::Instant};
+    // Only short profiling runs need retained events. Bound storage if a
+    // feature-enabled library is used by a long-running host.
+    type Event = (&'static str, f64, f64, f64);
+    fn record(event: Event) {
+        LOG.with_borrow_mut(|events| {
+            if events.len() < 65536 {
+                events.push(event);
+            }
+        });
+    }
+    thread_local! {
+        pub static SPLIT: Cell<bool> = const { Cell::new(false) };
+        static LOG: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+    pub fn host(name: &'static str, t: Instant) {
+        record((name, t.elapsed().as_secs_f64() * 1000., 0., 0.));
+    }
+    pub(super) fn command(
+        t: Instant,
+        commit: Instant,
+        first: &ProtocolObject<dyn MTLCommandBuffer>,
+        raw: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) {
+        let end = Instant::now();
+        // MPSGraph can commit and continue. Include earlier buffers and gaps.
+        record((
+            "cmd",
+            (commit - t).as_secs_f64() * 1000.,
+            (end - commit).as_secs_f64() * 1000.,
+            (raw.GPUEndTime() - first.GPUStartTime()) * 1000.,
+        ));
+    }
+    pub fn dump() {
+        LOG.with_borrow_mut(|l| {
+            for (name, a, b, c) in l.drain(..) {
+                println!("{name} {a:.5} {b:.5} {c:.5}");
+            }
+        });
     }
 }
