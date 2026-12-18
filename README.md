@@ -140,6 +140,10 @@ and shaders. Set the variable before opening the engine or plugin session.
 four options. Use `RIFE_METAL_BACKEND=resize-first` for the stage 0–3 input
 change alone, or `RIFE_METAL_BACKEND=combined` to also prune stage 4.
 
+[Task 3 results](PROFILE.md#task-3--reuse-prepared-textures) cover texture
+reuse. Select `RIFE_METAL_BACKEND=prep` for Task 3 by itself or
+`RIFE_METAL_BACKEND=combined-prep` for Tasks 1–3 together.
+
 ## In-memory host interface
 
 [`abner-plugins/rife-metal`](abner-plugins/rife-metal/README.md) is the Abner

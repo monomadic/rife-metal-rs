@@ -143,6 +143,56 @@ fn cached_resize_parity() -> Result<()> {
 fn resize_intermediates() -> Result<()> {
     cached_parity(Backend::ResizeFirst, true)
 }
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn cached_prep_parity() -> Result<()> {
+    cached_parity(Backend::Prep, false)?;
+    cached_parity(Backend::CombinedPrep, false)
+}
+
+// Inspect private RGBA16Float textures only after all phases have completed.
+fn read_texture(gpu: &Gpu, texture: &Texture) -> Result<Vec<u16>> {
+    objc2::rc::autoreleasepool(|_| -> Result<_> {
+        let (width, height) = (texture.width(), texture.height());
+        assert_eq!(texture.pixelFormat(), MTLPixelFormat::RGBA16Float);
+        let bytes = width * height * 8;
+        let dst = gpu.buffer(bytes, true)?;
+        let cb = gpu.command()?;
+        unsafe {
+            let enc = cb.cb.commandBuffer().blitCommandEncoder().unwrap();
+            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                texture,0,0,MTLOrigin{x:0,y:0,z:0},MTLSize{width,height,depth:1},&dst,0,width*8,bytes
+            );
+            enc.endEncoding();
+        }
+        cb.finish()?;
+        Ok(
+            unsafe { std::slice::from_raw_parts(dst.contents().as_ptr().cast::<u16>(), bytes / 2) }
+                .to_vec(),
+        )
+    })
+}
+
+fn compare_prepared(a: &Engine, b: &Engine) -> Result<()> {
+    assert!(b.prev_prepared);
+    for (label, left, right) in [
+        ("full", &a.pool.src_full, &b.pool.src_full),
+        ("internal", &a.pool.src_int, &b.pool.src_int),
+        ("feature", &a.pool.feature, &b.pool.feature),
+    ] {
+        for side in 0..2 {
+            let original = read_texture(&a.gpu, &left[side])?;
+            // The cached path has rotated the pair for the next call.
+            let cached = read_texture(&b.gpu, &right[1 - side])?;
+            ensure!(
+                original == cached,
+                "{label} texture mismatch on side {side}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
     let (model, shader) = abi::resources()?;
     let mut mismatches = 0;
@@ -181,6 +231,9 @@ fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
                 b.captures = Some(vec![]);
                 let left = a.push_bgra(&pixels, phases)?;
                 let right = b.push_bgra(&pixels, phases)?;
+                if candidate.caches_textures() && frame > 0 {
+                    compare_prepared(&a, &b)?;
+                }
                 let lhs = a.captures.take().unwrap();
                 let rhs = b.captures.take().unwrap();
                 for len in [left.len(), right.len(), lhs.len(), rhs.len()] {
@@ -208,5 +261,73 @@ fn cached_parity(candidate: Backend, probe: bool) -> Result<()> {
     }
     println!("{samples} retained f16 values tested");
     assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Metal and RIFE resources"]
+fn prep_stream_lifecycle() -> Result<()> {
+    let (model, shader) = abi::resources()?;
+    let (w, h) = (130, 66);
+    let pixels = |i: usize| {
+        (0..w * h * 4)
+            .map(|j| {
+                if j % 4 == 3 {
+                    255
+                } else {
+                    ((j * 19 + i * 127) ^ (j / 97 + i * 31)) as u8
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    for backend in [Backend::Prep, Backend::CombinedPrep] {
+        for tier in ["hq", "balanced", "fast"] {
+            let open = |mode| Engine::new_with_backend(w, h, tier, &model, &shader, mode);
+            let mut a = open(Backend::Graph)?;
+            let mut b = open(backend)?;
+            let push = |a: &mut Engine, b: &mut Engine, i: usize, phases: &[f32]| -> Result<()> {
+                let frame = pixels(i);
+                let left = a.push_bgra(&frame, phases)?;
+                let right = b.push_bgra(&frame, phases)?;
+                ensure!(left == right, "{backend:?} {tier} frame {i} differs");
+                assert_eq!(b.prev_prepared, !right.is_empty());
+                Ok(())
+            };
+            push(&mut a, &mut b, 0, &[])?;
+            push(&mut a, &mut b, 1, &[0.5])?;
+            let x = Image::new(w, h, &pixels(21))?;
+            let y = Image::new(w, h, &pixels(22))?;
+            // Borrow the texture pool for another stream without changing
+            // the oracle's stream. Exercise both success and failure.
+            let other = b.isolated_pair(&x, &y, 0.3)?;
+            assert!(!b.prev_prepared);
+            ensure!(other.bgra()? == open(Backend::Graph)?.isolated_pair(&x, &y, 0.3)?.bgra()?);
+            push(&mut a, &mut b, 2, &[0.2, 0.7])?;
+            assert!(b.isolated_pair(&x, &y, 1.0).is_err());
+            assert!(!b.prev_prepared);
+            push(&mut a, &mut b, 3, &[0.5])?;
+            push(&mut a, &mut b, 4, &[])?;
+            push(&mut a, &mut b, 5, &[0.5])?;
+            for stop in [1, 3, 6, 11] {
+                let mut reached = false;
+                let result = b.push_pixels_with(&x, &[0.25, 0.75], &mut |done| {
+                    if done == stop {
+                        reached = true;
+                        anyhow::bail!("cancel");
+                    }
+                    Ok(())
+                });
+                assert!(reached && result.is_err());
+                // Follow the public cancellation contract and retry the pair.
+                b.reset();
+                a.reset();
+                assert!(!b.prev_prepared);
+                push(&mut a, &mut b, 5, &[])?;
+                push(&mut a, &mut b, 21, &[0.25, 0.75])?;
+                push(&mut a, &mut b, 22, &[0.5])?;
+                push(&mut a, &mut b, 5, &[0.5])?;
+            }
+        }
+    }
     Ok(())
 }

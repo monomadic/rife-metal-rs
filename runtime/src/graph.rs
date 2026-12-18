@@ -39,6 +39,10 @@ impl Builder {
         let compact;
         let (shape, bytes): (&[usize], &[u8]) = match (self.prune_final, name) {
             (true, "block4.lastconv.0.weight") => {
+                anyhow::ensure!(
+                    shape == [4, 4, 52, 32],
+                    "unexpected {name} shape: {shape:?}"
+                );
                 compact = bytes
                     .as_chunks::<{ 52 * 32 * 2 }>()
                     .0
@@ -47,7 +51,10 @@ impl Builder {
                     .collect::<Vec<_>>();
                 (&[4, 4, 20, 32], &compact)
             }
-            (true, "block4.lastconv.0.bias") => (&[20], &bytes[..20 * 2]),
+            (true, "block4.lastconv.0.bias") => {
+                anyhow::ensure!(shape == [52], "unexpected {name} shape: {shape:?}");
+                (&[20], &bytes[..20 * 2])
+            }
             _ => (shape, bytes),
         };
         Ok(unsafe {

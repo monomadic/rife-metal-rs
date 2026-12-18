@@ -7,7 +7,9 @@ from pathlib import Path
 from statistics import mean, median
 
 BACKENDS = ("graph", "pruned")
-if "--resize" in sys.argv:
+if "--prep" in sys.argv:
+    BACKENDS = ("graph", "combined", "prep", "combined-prep")
+elif "--resize" in sys.argv:
     BACKENDS += ("resize-first", "combined")
 RUNTIME = "target/release/examples/profile"
 PLUGIN = "abner-plugins/rife-metal/target/release/examples/profile_plugin"
@@ -61,6 +63,7 @@ def compare(root, mode, width, tier, phases, n):
         commands = [[sum(map(float, s.split()[1:3])) for s in log if s.startswith("cmd ")]
                     for log in logs]
         assert all(len(v) == 1 + 15 * (n + 3) for v in commands)
+        report(f"{case}-prep", n, [v[-15*n::15] for v in commands])
         for stage, index in enumerate((1, 3, 6, 9, 12)):
             report(f"{case}-stage{stage}", n, [v[-15*n+index::15] for v in commands])
     else:
@@ -90,6 +93,13 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     root.mkdir()
     os.environ.setdefault("RIFE_METAL_RESOURCES", str(Path("target/release").resolve()))
+    if "--confirm" in sys.argv:
+        compare(root, "plugin", 1920, "hq", 1, 128)
+        if "--prep" in sys.argv:
+            # Isolate the incremental effect without four 4K models resident.
+            BACKENDS = ("combined", "combined-prep")
+            compare(root, "plugin", 3840, "hq", 1, 64)
+        sys.exit(0)
     for mode in ["plugin", "split", "bare"]:
         compare(root, mode, 1920, "hq", 1, 64)
     compare(root, "plugin", 1920, "hq", 3, 32 if len(BACKENDS) == 4 else 24)

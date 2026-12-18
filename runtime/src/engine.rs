@@ -37,13 +37,21 @@ pub enum Backend {
     Pruned,
     ResizeFirst,
     Combined,
+    Prep,
+    CombinedPrep,
 }
 impl Backend {
     pub(crate) fn prunes(self) -> bool {
-        matches!(self, Self::Pruned | Self::Combined)
+        matches!(self, Self::Pruned | Self::Combined | Self::CombinedPrep)
     }
     pub(crate) fn resizes_first(self) -> bool {
-        matches!(self, Self::ResizeFirst | Self::Combined)
+        matches!(
+            self,
+            Self::ResizeFirst | Self::Combined | Self::CombinedPrep
+        )
+    }
+    fn caches_textures(self) -> bool {
+        matches!(self, Self::Prep | Self::CombinedPrep)
     }
 }
 #[cfg(test)]
@@ -74,6 +82,8 @@ pub struct Engine {
     scale: f32,
     prev: usize,
     has_prev: bool,
+    // Side 0 textures contain the current stream’s previous source slot.
+    prev_prepared: bool,
     rounding: Option<[u32; 2]>,
 }
 /// RIFE's original HalfPrecision.floatToBits: nearest with midpoint magnitude up.
@@ -108,11 +118,13 @@ impl Engine {
     pub fn new(w: usize, h: usize, tier: &str, model: &Path, shader: &Path) -> Result<Self> {
         let backend = match std::env::var("RIFE_METAL_BACKEND").as_deref() {
             Ok("resize-first") => Backend::ResizeFirst,
+            Ok("prep") => Backend::Prep,
+            Ok("combined-prep") => Backend::CombinedPrep,
             Ok("combined") => Backend::Combined,
             Ok("pruned") => Backend::Pruned,
             Ok("graph") | Err(std::env::VarError::NotPresent) => Backend::Graph,
             _ => {
-                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first or combined")
+                anyhow::bail!("expected RIFE_METAL_BACKEND=graph, pruned, resize-first, combined, prep or combined-prep")
             }
         };
         Self::new_with_backend(w, h, tier, model, shader, backend)
@@ -263,6 +275,7 @@ impl Engine {
             scale,
             prev: 0,
             has_prev: false,
+            prev_prepared: false,
             rounding,
         })
     }
@@ -362,11 +375,14 @@ impl Engine {
         std::mem::swap(&mut self.slots, &mut legacy);
         self.prev = saved.0;
         self.has_prev = saved.1;
+        // The isolated pair borrowed the stream's texture pool, even on error.
+        self.prev_prepared = false;
         self.legacy_slots = Some(legacy);
         result
     }
     pub fn reset(&mut self) {
         self.has_prev = false;
+        self.prev_prepared = false;
         self.prev = 0;
     }
     fn prep(&self, cb: &Command, slot: usize, expand: bool, input: &Texture) -> Result<()> {
@@ -403,6 +419,9 @@ impl Engine {
         );
         if expand {
             for (side, idx) in [self.prev, slot].into_iter().enumerate() {
+                if side == 0 && self.prev_prepared {
+                    continue;
+                }
                 let s = &self.slots[idx];
                 g.dispatch(
                     cb,
@@ -413,15 +432,18 @@ impl Engine {
                     &[&p.src_full[side]],
                     &[],
                 )?;
-                g.dispatch(
-                    cb,
-                    "rifeRGBBufToRGBATex",
-                    self.iw,
-                    self.ih,
-                    &[&s.internal],
-                    &[&p.src_int[side]],
-                    &[],
-                )?;
+                // At HQ the full-size and internal textures alias each other.
+                if self.scale != 1.0 || !self.backend.caches_textures() {
+                    g.dispatch(
+                        cb,
+                        "rifeRGBBufToRGBATex",
+                        self.iw,
+                        self.ih,
+                        &[&s.internal],
+                        &[&p.src_int[side]],
+                        &[],
+                    )?;
+                }
                 g.dispatch(
                     cb,
                     "rife4ChBufToRGBATex",
@@ -501,6 +523,7 @@ impl Engine {
             cb.finish()?;
             self.prev = curr;
             self.has_prev = true;
+            self.prev_prepared = false;
             return Ok(vec![]);
         }
         // One phase without a step callback shares the features' command buffer.
@@ -557,6 +580,14 @@ impl Engine {
             outputs.push(output.crop(self.w, self.h)?);
             #[cfg(feature = "profile")]
             crate::gpu::profiling::host("crop", start);
+        }
+        // Publish the new texture bindings only after every phase, callback
+        // and crop succeeded. Rotate handles, never the underlying pixels.
+        if self.backend.caches_textures() {
+            self.pool.src_full.swap(0, 1);
+            self.pool.src_int.swap(0, 1);
+            self.pool.feature.swap(0, 1);
+            self.prev_prepared = true;
         }
         self.prev = curr;
         Ok(outputs)

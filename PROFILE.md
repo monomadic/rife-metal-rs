@@ -454,3 +454,139 @@ for backend in resize-first combined; do
 done
 python3 runtime/examples/compare-pruning.py /tmp/rife-task2 --resize
 ```
+
+## Task 3 · Reuse prepared textures
+
+Measured 2026-12-19 on the Task 0 M4 Pro and resources, AC power,
+active desktop. The default remains `graph`. The four benchmark paths are
+`graph`, `combined` (Tasks 1–2), `prep` (Task 3 alone), and `combined-prep`
+(Tasks 1–3). The Task 1 pruning path now also checks the transpose weight
+and bias shapes locally before slicing.
+
+### Change and scope
+
+At HQ the two resolutions share one image texture. Prepare it once per
+new frame. At lower tiers keep both the internal image and the full-size
+source for the final warp. Rotate texture handles only after the last phase,
+progress callback and crop succeed. This reuses the previous source without
+allocating a second texture pool. Reset, a push without inference, and
+return from an isolated pair invalidate reuse. The next interpolated pair
+rebuilds both sides.
+
+| Conversion dispatches per pair after the head | Original | First Task 3 pair | Cached Task 3 pair |
+|---|---:|---:|---:|
+| HQ | 6 | 4 | 2 |
+| Balanced or fast | 6 | 6 | 3 |
+
+These are counts from the host dispatch logic. The benchmarks measure
+both changes together. No warp, gather or new shader was implemented.
+
+### Measurements
+
+The same four-way driver and synthetic RGB16 fixture as Task 2 rotate
+individual calls across four warmed release processes. Each process primes
+once and warms up on three pairs. Timings exclude driver waits, decode and
+export. Plugin timing includes cancellation and progress. The suffix is
+the generated phase count. Values are mean ms per pair. Throughput changes
+use baseline time divided by candidate time minus one. The final columns
+compare Task 3 alone to Graph, all three to Tasks 1–2, and all three to Graph.
+
+| Case | Pairs | Graph | 1–2 | 3 only | 1–3 | 3 vs Graph | 1–3 vs 1–2 | 1–3 vs Graph |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bare-1920-hq-1 | 64 | 78.856 | 49.517 | 78.288 | 49.207 | +0.72% | +0.63% | +60.25% |
+| plugin-1920-balanced-1 | 32 | 23.188 | 17.406 | 22.735 | 17.355 | +1.99% | +0.29% | +33.61% |
+| plugin-1920-fast-1 | 32 | 10.804 | 10.247 | 10.811 | 9.847 | -0.07% | +4.07% | +9.71% |
+| plugin-1920-hq-1 | 64 | 82.218 | 52.039 | 81.519 | 51.514 | +0.86% | +1.02% | +59.60% |
+| plugin-1920-hq-3 | 32 | 233.467 | 143.933 | 232.481 | 143.755 | +0.42% | +0.12% | +62.41% |
+| plugin-3840-balanced-1 | 32 | 89.619 | 60.040 | 89.718 | 59.363 | -0.11% | +1.14% | +50.97% |
+| plugin-3840-fast-1 | 32 | 31.470 | 25.900 | 31.123 | 25.893 | +1.11% | +0.03% | +21.54% |
+| plugin-3840-hq-1 | 32 | 327.611 | 204.871 | 326.743 | 207.253 | +0.27% | -1.15% | +58.07% |
+
+### Combined profile
+
+Separate diagnostic trial at 1080p HQ with one phase, 64 measured calls
+per variant. Each section ends in a wait. Values are mean wall ms and
+include host encoding and command completion. Use the uninterrupted and
+plugin measurements above for frame latency.
+
+| Section | Graph | 1–2 | 3 only | 1–3 |
+|---|---:|---:|---:|---:|
+| Prep | 4.083 | 4.056 | 3.625 | 3.638 |
+| Stage 0 | 7.129 | 2.743 | 7.187 | 2.749 |
+| Stage 1 | 10.584 | 3.084 | 10.604 | 3.068 |
+| Stage 2 | 12.374 | 4.894 | 12.509 | 4.870 |
+| Stage 3 | 15.858 | 9.622 | 15.981 | 9.598 |
+| Stage 4 | 20.596 | 16.861 | 20.656 | 16.790 |
+| Accumulate | 1.956 | 1.910 | 1.983 | 1.897 |
+| Warps and copies | 5.978 | 6.001 | 6.017 | 5.965 |
+| Final | 0.977 | 0.979 | 0.970 | 0.986 |
+
+Preparation saved 0.458 ms by itself (63/64 wins), or 0.418 ms on top
+of Tasks 1–2 (60/64 wins). At the plugin boundary, the corresponding
+1080p HQ savings were 0.699 ms (44/64) and 0.525 ms (39/64). At three
+phases the incremental paired median saving was only 0.009 ms (16/32).
+The conversion work is shared across phases. Differences of this size can
+be obscured by desktop load. No samples were removed.
+
+### Checkpoint before shader work
+
+Stage 4 still costs 16.79 ms with pruning. Intermediate warps and copies
+together cost 5.97 ms. The Task 0 prepacked comparison used an unpruned
+graph and excluded packing. It supports a focused experiment, but the
+earlier 8.45–10.79 ms difference cannot be counted as a current saving.
+
+I would budget one to two working days for a stage 4 input experiment
+before the warp work. Start with 28 channels, time packing plus the
+pruned graph against the current combined path, then test 32 channels
+separately. Check the packed f16 tensor, retained outputs and full plugin
+latency. Reassess the wider work after that measurement. No input gather
+or warp fusion is part of this change.
+
+### Confirmation runs
+
+At 1080p HQ, the four-way plugin repeat used 128 single-phase pairs.
+Task 3 alone went from 82.011 to 81.708 ms (+0.37% throughput, 76/128
+wins). Adding it to Tasks 1–2 went from 51.768 to 51.384 ms (+0.75%,
+90/128 wins). All three beat Graph in 128/128 comparisons, +59.60%
+throughput overall. Task 3 accounts for only a small share of this gain.
+
+At 4K HQ, adding Task 3 to Tasks 1–2 was 1.15% slower in the initial
+four-way run (16/32 wins). To check this, the repeat kept only the two
+relevant models resident and alternated them over 64 pairs. Time fell
+from 197.620 to 195.874 ms (+0.89%, 54/64 wins). Given the direction
+change, the 4K HQ plugin effect remains uncertain. Keep the path opt-in.
+
+### Bitwise validation
+
+For each of `prep` and `combined-prep` against Graph, the full cached grid
+matched exactly across all 108 generated frames. The test compared all
+623,554,560 raw final-stage f16 flow and mask values and 1,121,555,376
+BGRA bytes per backend. It also compared the complete RGBA16Float texture
+contents for both sources after each of 36 pairs, accounting for slot
+rotation. The full-size and internal views intentionally alias at HQ.
+Readbacks are test-only.
+
+All three tiers passed the padded stream lifecycle test on both candidates.
+It covers initial fill, rotation, a zero-phase push, isolated pair success
+and failure interleaved with streaming, cancellation at steps 1, 3, 6
+and 11 of a two-phase call, reset and retry. Both candidates passed the
+19 plugin unit tests, legacy stream-history check and all 108 Swift oracle
+output comparisons using the full grid. Exactness applies to the tested
+hardware, software and fixtures.
+
+### Reproduce Task 3
+
+Rebuild both release examples using the Task 0 commands and use fresh
+output directories. Set `RIFE_SWIFT_REFERENCE` to the preserved Swift
+library and bundles for the independent reference test.
+
+```sh
+export RIFE_METAL_RESOURCES="$PWD/target/release"
+cargo test --release --locked -p rife-runtime --lib prep -- --ignored --test-threads=1 --nocapture
+for backend in prep combined-prep; do
+  RIFE_METAL_BACKEND=$backend RIFE_PARITY_FULL_SIZE=1 cargo test --release --locked -p rife-runtime --test parity -- --ignored
+  RIFE_METAL_BACKEND=$backend cargo test --release --locked --manifest-path abner-plugins/rife-metal/Cargo.toml --lib
+done
+python3 runtime/examples/compare-pruning.py /tmp/rife-task3 --prep
+python3 runtime/examples/compare-pruning.py /tmp/rife-task3-repeat-run --prep --confirm
+```
