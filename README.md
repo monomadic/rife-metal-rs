@@ -36,6 +36,10 @@ cd /path/to/rife-metal-rs
 
 The installer fetches pinned public RIFE assets, verifies the release archive's
 SHA-256, builds the Rust workspace and installs `~/.local/bin/rife-metal-rs`.
+It also builds the Abner processor plugin and installs
+`~/.config/abner/plugins/librife_metal_plugin.dylib`, which Abner loads when
+`ABNER_PLUGIN_PATH` is unset (`ABNER_PLUGIN_DIR=none` skips it; see
+[the plugin's README](abner-plugins/rife-metal/README.md#setup)).
 `PREFIX=/other/path` changes the prefix. The executable, Rust dylib, model and
 shader bundles live under `~/.local/libexec/rife-metal-rs/`; keep that directory
 together when moving an installation. Installed files do not need either source
