@@ -39,7 +39,11 @@ pub fn resources() -> Result<(PathBuf, PathBuf)> {
             }
         }
         // A host that links this crate statically (the Abner plugin) finds the
-        // installed resources here.
+        // installed resources here: the runtime directory `install.sh` built
+        // this copy for (any PREFIX), then the default one.
+        if let Some(dir) = option_env!("RIFE_METAL_INSTALL_DIR") {
+            roots.push(PathBuf::from(dir));
+        }
         if let Some(home) = std::env::var_os("HOME") {
             roots.push(PathBuf::from(home).join(".local/libexec/rife-metal-rs"));
         }

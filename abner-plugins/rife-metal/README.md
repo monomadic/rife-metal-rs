@@ -8,12 +8,28 @@ or intermediate files are involved in processing.
 
 ## Setup
 
-Build the standalone plugin and point a matching Abner host at it.
-Run the installer once if the model and shader resources are missing.
+The repository's installer builds this plugin and installs it where Abner looks
+for per-user plugins, with the model and shader resources:
 
 ```sh
 cd ~/src/rife-metal-rs
-./install.sh
+./install.sh                 # also writes ~/.config/abner/plugins/librife_metal_plugin.dylib
+~/src/abner/target/release/abner --list-processors
+```
+
+Abner searches `~/.config/abner/plugins` whenever `ABNER_PLUGIN_PATH` is unset.
+The library is built against the Abner checkout beside this one
+(`../abner`, or `ABNER_SRC=/path/to/abner`) so its ABI fingerprint matches the
+host built from that checkout with the same toolchain; with no checkout it falls
+back to the revision `Cargo.toml` pins. Re-run `./install.sh` after updating
+Abner or Rust: a stale library is refused at load with the field that differs.
+`ABNER_PLUGIN_DIR=/other/dir` installs elsewhere, `ABNER_PLUGIN_DIR=none` skips
+the plugin. The library finds its resources in the `PREFIX` it was installed
+with, so it needs no `RIFE_METAL_RESOURCES`.
+
+For development, build in place and point Abner at the build:
+
+```sh
 cd abner-plugins/rife-metal
 cargo build --release --locked
 export ABNER_PLUGIN_PATH="$PWD/target/release"
@@ -32,8 +48,8 @@ launcher and excludes RIFE from its linked processors. Use only one copy.
 Requires Apple silicon and macOS 14+. At session creation the runtime looks for
 `RifeMetal_RifeMetal.bundle` (the `.rmw` weights) and
 `RifeMetal_RifeMetalCore.bundle` (`default.metallib`) in `RIFE_METAL_RESOURCES`
-if set, otherwise beside the executable and then in
-`~/.local/libexec/rife-metal-rs/`. Listing plugins does not need them; a missing
+if set, otherwise beside the library, beside the executable, in the runtime
+directory `install.sh` built it for, and then in `~/.local/libexec/rife-metal-rs/`. Listing plugins does not need them; a missing
 resource produces an actionable error.
 
 `abner-processor-api` is pinned to an Abner Git revision for standalone builds;
