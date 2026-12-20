@@ -8,24 +8,27 @@ or intermediate files are involved in processing.
 
 ## Setup
 
-The repository's installer builds this plugin and installs it where Abner looks
-for per-user plugins, with the model and shader resources:
+Abner's plugin installer builds this plugin and installs it where Abner looks
+for per-user plugins, with the model and shader resources. Link the plugin into
+an Abner checkout once, then install:
 
 ```sh
-cd ~/src/rife-metal-rs
-./install.sh                 # also writes ~/.config/abner/plugins/libabner_plugin_abner_rife_metal.dylib
-~/src/abner/target/release/abner --list-processors
+cd ~/src/abner
+ln -s ../../rife-metal-rs/abner-plugins/rife-metal plugins/rife-metal
+cargo install-plugins --dylib rife-metal   # or every plugins/ entry: cargo install-plugins
+target/release/abner --list-processors
 ```
 
-Abner searches `~/.config/abner/plugins` whenever `ABNER_PLUGIN_PATH` is unset.
-The library is built against the Abner checkout beside this one
-(`../abner`, or `ABNER_SRC=/path/to/abner`) so its ABI fingerprint matches the
-host built from that checkout with the same toolchain; with no checkout it falls
-back to the revision `Cargo.toml` pins. Re-run `./install.sh` after updating
-Abner or Rust: a stale library is refused at load with the field that differs.
-`ABNER_PLUGIN_DIR=/other/dir` installs elsewhere, `ABNER_PLUGIN_DIR=none` skips
-the plugin. The library finds its resources in the `PREFIX` it was installed
-with, so it needs no `RIFE_METAL_RESOURCES`.
+This writes `~/.config/abner/plugins/libabner_plugin_abner_rife_metal.dylib`,
+which Abner loads whenever `ABNER_PLUGIN_PATH` is unset, built against that
+checkout so its ABI fingerprint matches the host. Re-run it after updating Abner
+or Rust: a stale library is refused at load with the field that differs.
+[`abner-bundle.sh`](abner-bundle.sh) is the hook the installer sources: it runs
+the repository's `prepare.sh` when the pinned assets are not fetched yet, and
+stages the model and shader bundles into
+`libabner_plugin_abner_rife_metal.dylib.runtime` beside the library, so the
+installed plugin needs neither `RIFE_METAL_RESOURCES` nor this checkout.
+`cargo bundle --with-plugins` carries that folder into `Abner.app`.
 
 For development, build in place and point Abner at the build:
 
@@ -38,22 +41,19 @@ export ABNER_PLUGIN_PATH="$PWD/target/release"
 
 The plugin workspace builds `target/release/librife_metal_plugin.dylib`.
 The small cdylib crate exports Abner's ABI fingerprint and entry point.
-The processor crate stays reusable for tests and Abner's own build helper.
-For a host checkout with a different SDK, compiler or ABI fingerprint,
-use its helper with the plugin linked into the source directory as before.
-Run `cargo build-with-plugins --release --dylib abner-rife-metal` from Abner
-with `ABNER_PLUGIN_PATH` unset. This builds a matching library beside the
-launcher and excludes RIFE from its linked processors. Use only one copy.
+The processor crate stays reusable for tests and Abner's installer, which
+generates its own cdylib shim. A library built in place carries no resources
+and reads them from this checkout (`./prepare.sh` fetches them).
 
 Requires Apple silicon and macOS 14+. At session creation the runtime looks for
 `RifeMetal_RifeMetal.bundle` (the `.rmw` weights) and
 `RifeMetal_RifeMetalCore.bundle` (`default.metallib`) in `RIFE_METAL_RESOURCES`
-if set, otherwise beside the library, beside the executable, in the runtime
-directory `install.sh` built it for, and then in `~/.local/libexec/rife-metal-rs/`. Listing plugins does not need them; a missing
+if set, otherwise in the library's `.runtime` folder, beside the library, beside
+the executable, and then in the checkout the library was built from. Listing plugins does not need them; a missing
 resource produces an actionable error.
 
 `abner-processor-api` is pinned to an Abner Git revision for standalone builds;
-`cargo build-with-plugins` patches it to the host's local SDK.
+Abner's installer patches it to the host's local SDK.
 
 Choose **RIFE Metal** in Abner's processor strip, or launch:
 

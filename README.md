@@ -19,7 +19,7 @@ RIFE phase. The final source frame is held to the source end, rounding duration
 up by less than one output frame. HQ/balanced/fast select full/half/quarter
 resolution motion estimation; output dimensions stay unchanged.
 
-## Build and install on another Mac
+## Build on another Mac
 
 Requires Apple silicon, macOS 14+, Rust/Cargo, Apple command-line linker tools,
 and FFmpeg including libsvtav1 for AV1 output. The shared `metal-bridge` crate
@@ -31,20 +31,22 @@ xcode-select --install             # if developer tools are not installed
 brew install rust ffmpeg           # if not already installed
 # Keep rife-metal-rs and topaz-rs beside one another under your source directory.
 cd /path/to/rife-metal-rs
-./install.sh
+./prepare.sh
+cargo build --release --locked --workspace
+target/release/rife-metal-rs --help
 ```
 
-The installer fetches pinned public RIFE assets, verifies the release archive's
-SHA-256, builds the Rust workspace and installs `~/.local/bin/rife-metal-rs`.
-It also builds the Abner processor plugin and installs
-`~/.config/abner/plugins/libabner_plugin_abner_rife_metal.dylib` (Abner's standard name, the file `cargo install-plugins` also writes), which Abner loads when
-`ABNER_PLUGIN_PATH` is unset (`ABNER_PLUGIN_DIR=none` skips it; see
-[the plugin's README](abner-plugins/rife-metal/README.md#setup)).
-`PREFIX=/other/path` changes the prefix. The executable, Rust dylib, model and
-shader bundles live under `~/.local/libexec/rife-metal-rs/`; keep that directory
-together when moving an installation. Installed files do not need either source
-checkout. The `libRifeNative.dylib` name and `RifeMetal_*.bundle` resource names
-are kept from the earlier Swift runtime; the dylib implementation is Rust.
+`prepare.sh` fetches pinned public RIFE assets and verifies the release
+archive's SHA-256. The build leaves the executable, `libRifeNative.dylib` and
+the model and shader bundles (`RifeMetal_*.bundle`) together in
+`target/release/`; run the executable from there, or keep those files together
+when copying them elsewhere. The `libRifeNative.dylib` name and
+`RifeMetal_*.bundle` resource names are kept from the earlier Swift runtime; the
+dylib implementation is Rust.
+
+The Abner processor plugin is installed by Abner's own `cargo install-plugins`,
+which also puts the model and shader bundles beside the library; see
+[the plugin's README](abner-plugins/rife-metal/README.md#setup).
 
 For development:
 
@@ -204,7 +206,7 @@ its capacity, filled with a terminated UTF-8 message on failure. Release each
 context with `close` before unloading the library. Runtime resources remain
 beside the dylib. No media decoding, encoding or files are used by this API.
 
-Re-run `./install.sh` to make this interface available to plugins. The video CLI
+Rebuild (and, for Abner, re-run its `cargo install-plugins`) to make this interface available to plugins. The video CLI
 continues to use its existing resident streaming interface.
 
 The plugin's version 2 interface adds `rm_pair_batch_v2` and `rm_pair_reset_v2`.

@@ -19,33 +19,27 @@ pub fn resources() -> Result<(PathBuf, PathBuf)> {
     if let Some(root) = std::env::var_os("RIFE_METAL_RESOURCES") {
         roots.push(PathBuf::from(root));
     } else {
+        let mut image = None;
         unsafe {
             let mut info: libc::Dl_info = std::mem::zeroed();
             if libc::dladdr(rm_pair_open_v1 as *const c_void, &mut info) != 0
                 && !info.dli_fname.is_null()
             {
-                if let Some(parent) = Path::new(std::ffi::OsStr::from_bytes(
+                image = Some(PathBuf::from(std::ffi::OsStr::from_bytes(
                     CStr::from_ptr(info.dli_fname).to_bytes(),
-                ))
-                .parent()
-                {
-                    roots.push(parent.to_path_buf());
-                }
+                )));
+            }
+        }
+        if let Some(image) = &image {
+            roots.extend(plugin_runtime_dirs(image));
+            if let Some(parent) = image.parent() {
+                roots.push(parent.to_path_buf());
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 roots.push(parent.to_path_buf());
             }
-        }
-        // A host that links this crate statically (the Abner plugin) finds the
-        // installed resources here: the runtime directory `install.sh` built
-        // this copy for (any PREFIX), then the default one.
-        if let Some(dir) = option_env!("RIFE_METAL_INSTALL_DIR") {
-            roots.push(PathBuf::from(dir));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join(".local/libexec/rife-metal-rs"));
         }
     }
     for root in roots {
@@ -56,7 +50,42 @@ pub fn resources() -> Result<(PathBuf, PathBuf)> {
             return Ok((model, shader));
         }
     }
-    anyhow::bail!("RIFE resources missing; run rife-metal-rs ./install.sh or set RIFE_METAL_RESOURCES")
+    if std::env::var_os("RIFE_METAL_RESOURCES").is_none() {
+        // A copy linked into something that carries no resources (tests, a
+        // plugin built in place) uses the checkout it was built from.
+        let assets =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/.build-deps/rife-metal/Sources");
+        let model = assets.join("RifeMetal/Resources/rife-v4.26.rmw");
+        let shader = assets.join("RifeMetalCore/default.metallib");
+        if model.is_file() && shader.is_file() {
+            return Ok((model, shader));
+        }
+    }
+    anyhow::bail!(
+        "RIFE resources missing; run `cargo install-plugins` from Abner (plugin), build with `./prepare.sh && cargo build --release` (CLI), or set RIFE_METAL_RESOURCES"
+    )
+}
+/// Where Abner's `cargo install-plugins` puts what the plugin's
+/// `abner-bundle.sh` stages: `<library>.runtime` beside the installed library.
+/// A reloading Abner loads a copy named `<n>-<library>` from a temporary
+/// folder, so the plugin folders are searched under the original name too.
+fn plugin_runtime_dirs(image: &Path) -> Vec<PathBuf> {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return vec![];
+    };
+    let original = match name.split_once('-') {
+        Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => name,
+    };
+    let mut dirs = vec![image.with_file_name(format!("{name}.runtime"))];
+    let folders = match std::env::var_os("ABNER_PLUGIN_PATH") {
+        Some(path) => std::env::split_paths(&path).collect(),
+        None => std::env::var_os("HOME")
+            .map(|home| vec![PathBuf::from(home).join(".config/abner/plugins")])
+            .unwrap_or_default(),
+    };
+    dirs.extend(folders.into_iter().map(|dir| dir.join(format!("{original}.runtime"))));
+    dirs
 }
 use std::os::unix::ffi::OsStrExt;
 fn c_string(s: &str) -> *mut c_char {
