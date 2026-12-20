@@ -50,9 +50,16 @@ else
   echo "No Abner checkout at $abner_src (set ABNER_SRC); building against the pinned revision" >&2
   (cd "$plugin" && cargo build --release --locked -p rife-metal-plugin)
 fi
-lib=librife_metal_plugin.dylib
+built=librife_metal_plugin.dylib
+# Installed under Abner's standard name, libabner_plugin_<package>.dylib, the
+# same file `cargo install-plugins` writes for this crate: either install
+# replaces the other's copy instead of leaving a duplicate, and Abner's pruning
+# recognises it.
+lib=libabner_plugin_abner_rife_metal.dylib
 mkdir -p "$plugin_dir"
 # Write beside, then rename: a running Abner never sees a half-written file.
-install -m 755 "$plugin/target/release/$lib" "$plugin_dir/.$lib.tmp"
+install -m 755 "$plugin/target/release/$built" "$plugin_dir/.$lib.tmp"
 mv -f "$plugin_dir/.$lib.tmp" "$plugin_dir/$lib"
+# The name earlier installs used.
+rm -f "$plugin_dir/$built"
 echo "Installed $plugin_dir/$lib (check: abner --list-processors)"

@@ -13,7 +13,7 @@ for per-user plugins, with the model and shader resources:
 
 ```sh
 cd ~/src/rife-metal-rs
-./install.sh                 # also writes ~/.config/abner/plugins/librife_metal_plugin.dylib
+./install.sh                 # also writes ~/.config/abner/plugins/libabner_plugin_abner_rife_metal.dylib
 ~/src/abner/target/release/abner --list-processors
 ```
 
