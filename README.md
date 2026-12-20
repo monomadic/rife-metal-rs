@@ -134,6 +134,8 @@ Compare `wall_s` and `output_fps_end_to_end` using identical input, tier, encode
 bitrate, and audio settings. See [VALIDATION.md](VALIDATION.md) for measured checks.
 [OPTIMISATION_PROPOSAL.md](OPTIMISATION_PROPOSAL.md) profiles where a 1080p HQ frame's
 time goes and proposes fused stage kernels to cut it.
+[OPTIMISATION_PLAYBOOK.md](OPTIMISATION_PLAYBOOK.md) distils how those optimisations
+were found into a reusable brief for future optimisation work.
 
 [Task 1 results](PROFILE.md#task-1--prune-the-final-feature-output) cover the
 experimental `RIFE_METAL_BACKEND=pruned` path, which skips eight unused feature
