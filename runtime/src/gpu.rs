@@ -6,7 +6,13 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use objc2_metal_performance_shaders::{MPSCommandBuffer, MPSDataType};
 use objc2_metal_performance_shaders_graph::MPSGraphTensorData;
-use std::{cell::RefCell, collections::HashMap, path::Path, ptr::NonNull};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    ptr::NonNull,
+};
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -139,19 +145,7 @@ impl Gpu {
             .context("Metal texture allocation")
     }
     pub fn command(&self) -> Result<Command> {
-        let cb = self
-            .context
-            .queue()
-            .commandBuffer()
-            .context("Metal command buffer")?;
-        Ok(Command {
-            #[cfg(feature = "profile")]
-            start: std::time::Instant::now(),
-            #[cfg(feature = "profile")]
-            first: cb.clone(),
-            cb: unsafe { MPSCommandBuffer::commandBufferWithCommandBuffer(&cb) },
-            encoder: RefCell::new(None),
-        })
+        Command::new(self.context)
     }
     // One dispatch binds independent Metal buffer, texture and constant tables.
     #[allow(clippy::too_many_arguments)]
@@ -218,18 +212,39 @@ pub struct Command {
     encoder: RefCell<Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>>,
 }
 impl Command {
+    fn new(context: &Context) -> Result<Self> {
+        let cb = context
+            .queue()
+            .commandBuffer()
+            .context("Metal command buffer")?;
+        Ok(Self {
+            #[cfg(feature = "profile")]
+            start: std::time::Instant::now(),
+            #[cfg(feature = "profile")]
+            first: cb.clone(),
+            cb: unsafe { MPSCommandBuffer::commandBufferWithCommandBuffer(&cb) },
+            encoder: RefCell::new(None),
+        })
+    }
     pub fn end_compute(&self) {
         if let Some(enc) = self.encoder.borrow_mut().take() {
             enc.endEncoding();
         }
     }
+    /// The Metal buffer the next `commit` submits; MPSGraph may have replaced
+    /// the original through `commitAndContinue`. Wait on this and read its
+    /// status, not `cb`'s: MPSCommandBuffer only forwards those messages, and
+    /// objc2 panics in debug builds on a method the class does not have.
+    fn live(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+        unsafe { self.cb.rootCommandBuffer() }
+    }
     pub fn finish(self) -> Result<()> {
         self.end_compute();
         #[cfg(feature = "profile")]
         let commit = std::time::Instant::now();
+        let raw = self.live();
         self.cb.commit();
-        self.cb.waitUntilCompleted();
-        let raw = unsafe { self.cb.commandBuffer() };
+        raw.waitUntilCompleted();
         #[cfg(feature = "profile")]
         profiling::command(self.start, commit, &self.first, &raw);
         ensure!(
@@ -240,12 +255,12 @@ impl Command {
         Ok(())
     }
 }
-impl Drop for Command {
-    fn drop(&mut self) {
-        // MPSGraph may commitAndContinue before a later operation fails. Drain
-        // the current command before reusable input buffers can be overwritten.
-        self.end_compute();
-        let raw = unsafe { self.cb.commandBuffer() };
+impl Command {
+    fn drain(&mut self) {
+        if let Some(enc) = self.encoder.get_mut().take() {
+            enc.endEncoding();
+        }
+        let raw = self.live();
         if matches!(
             raw.status(),
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued
@@ -255,8 +270,17 @@ impl Drop for Command {
         if raw.status() != MTLCommandBufferStatus::Completed
             && raw.status() != MTLCommandBufferStatus::Error
         {
-            self.cb.waitUntilCompleted();
+            raw.waitUntilCompleted();
         }
+    }
+}
+impl Drop for Command {
+    fn drop(&mut self) {
+        // MPSGraph may commitAndContinue before a later operation fails. Drain
+        // the current command before reusable input buffers can be overwritten.
+        // A panic leaving a destructor during unwinding aborts the host, so
+        // none may; the panic hook still reports it.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.drain()));
     }
 }
 
@@ -379,5 +403,67 @@ pub mod profiling {
                 println!("{name} {a:.5} {b:.5} {c:.5}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // These run in debug builds, where objc2 checks every message against the
+    // receiver's class. No model or shader library is needed.
+    const BYTES: usize = 32 << 20;
+
+    /// A command that fills a shared buffer, which shows whether it was waited for.
+    fn filling(value: u8) -> (Command, Buffer) {
+        let context = Context::shared().unwrap();
+        let buffer = context
+            .device()
+            .newBufferWithLength_options(BYTES, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let command = Command::new(context).unwrap();
+        fill(&command, &buffer, value);
+        (command, buffer)
+    }
+    fn fill(command: &Command, buffer: &Buffer, value: u8) {
+        let encoder = unsafe { command.cb.commandBuffer() }
+            .blitCommandEncoder()
+            .unwrap();
+        encoder.fillBuffer_range_value(buffer, (0..BYTES).into(), value);
+        encoder.endEncoding();
+    }
+    fn last(buffer: &Buffer) -> u8 {
+        unsafe { *buffer.contents().as_ptr().cast::<u8>().add(BYTES - 1) }
+    }
+
+    #[test]
+    fn finish_waits_for_the_gpu() {
+        let (command, buffer) = filling(7);
+        command.finish().unwrap();
+        assert_eq!(last(&buffer), 7);
+    }
+    #[test]
+    fn finish_waits_for_the_buffer_that_replaced_a_continued_one() {
+        let (command, buffer) = filling(7);
+        unsafe { command.cb.commitAndContinue() };
+        fill(&command, &buffer, 9);
+        command.finish().unwrap();
+        assert_eq!(last(&buffer), 9);
+    }
+    #[test]
+    fn drop_without_finish_drains_the_gpu() {
+        let (command, buffer) = filling(7);
+        drop(command);
+        assert_eq!(last(&buffer), 7);
+    }
+    #[test]
+    fn drop_while_unwinding_does_not_abort() {
+        let (command, buffer) = filling(7);
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _command = command;
+            panic!("expected by this test");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(last(&buffer), 7);
     }
 }
